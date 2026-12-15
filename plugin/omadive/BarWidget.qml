@@ -17,6 +17,7 @@ Ui.BarWidget {
 
     property bool active: false
     property string daemonState: "stopped"
+    property string daemonMode: "ptt"
     property string detailText: "Omadive (Klick zum Starten)"
     property string lastReply: ""
     property string lastAction: ""
@@ -25,19 +26,20 @@ Ui.BarWidget {
     readonly property string iconGlyph: {
         if (daemonState === "error") return "󰍭";
         if (daemonState === "thinking" || daemonState === "executing") return "󰔟";
-        if (daemonState === "speech" || daemonState === "listening") return "󰍬";
+        if (daemonState === "recording" || daemonState === "speech" || daemonState === "listening" || daemonState === "armed") return "󰍬";
         return "󰍭";
     }
 
     readonly property color stateColor: {
         if (daemonState === "error") return "#f38ba8";
-        if (daemonState === "speech") return "#a6e3a1";
+        if (daemonState === "recording" || daemonState === "speech") return "#a6e3a1";
         if (daemonState === "thinking" || daemonState === "executing") return "#f9e2af";
         return "#89b4fa";
     }
 
     readonly property string tooltipBody: {
-        var lines = ["Omadive Voice Control — " + daemonState];
+        var modeTag = daemonMode ? (" [" + daemonMode.toUpperCase() + "]") : "";
+        var lines = ["Omadive Voice Control" + modeTag + " — " + daemonState];
         if (detailText) lines.push(detailText);
         if (lastAction) lines.push("Letzte Aktion: " + lastAction);
         if (lastReply) lines.push("Antwort: " + lastReply);
@@ -53,6 +55,7 @@ Ui.BarWidget {
             var payload = data.status ? data.status : data;
             if (payload.active !== undefined) root.active = Boolean(payload.active);
             if (payload.state !== undefined) root.daemonState = String(payload.state);
+            if (payload.mode !== undefined) root.daemonMode = String(payload.mode);
             if (payload.detail !== undefined) root.detailText = String(payload.detail);
             if (payload.last_reply !== undefined) root.lastReply = String(payload.last_reply);
             if (payload.last_action !== undefined) root.lastAction = String(payload.last_action);
@@ -125,7 +128,7 @@ Ui.BarWidget {
         bar: root.bar
         opticalSize: Math.max(12, root.resolvedBarSize - (Commons.Style && Commons.Style.space ? Commons.Style.space(6) : 6))
         text: root.iconGlyph
-        iconComponent: (root.active || root.daemonState === "error") ? activeGlyphComponent : null
+        iconComponent: (root.active || root.daemonState === "recording" || root.daemonState === "error") ? activeGlyphComponent : null
         tooltipText: root.tooltipBody
 
         onPressed: function(buttonCode) {

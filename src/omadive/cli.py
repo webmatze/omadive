@@ -56,13 +56,27 @@ async def _cmd_daemon(config: OmadiveConfig) -> int:
     return 0
 
 
-async def _cmd_socket_action(config: OmadiveConfig, cmd: str, *, autostart: bool = False) -> int:
+async def _cmd_socket_action(
+    config: OmadiveConfig,
+    cmd: str,
+    *,
+    autostart: bool = False,
+    extra: dict[str, Any] | None = None,
+) -> int:
+    payload: dict[str, Any] = {"cmd": cmd, **(extra or {})}
     try:
-        res = await send_daemon_command(config.socket_path, {"cmd": cmd})
+        res = await send_daemon_command(config.socket_path, payload)
     except (FileNotFoundError, ConnectionRefusedError, OSError):
-        if autostart and cmd in {"toggle", "start"}:
+        if autostart and cmd in {"toggle", "start", "ptt_start"}:
             _spawn_background_daemon(config)
-            res = await send_daemon_command(config.socket_path, {"cmd": "start"})
+            if cmd == "ptt_start":
+                await send_daemon_command(config.socket_path, {"cmd": "start"})
+                res = await send_daemon_command(config.socket_path, payload)
+            else:
+                res = await send_daemon_command(config.socket_path, {"cmd": "start"})
+        elif cmd in {"ptt_start", "ptt_stop"}:
+            # Silently ignore PTT key events when the daemon is not running
+            return 0
         else:
             print(
                 json.dumps(
@@ -243,6 +257,23 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("stop", help="Stop listening for voice commands")
     sub.add_parser("cancel", help="Immediately abort active voice action and stop listening")
 
+    p_ptt_start = sub.add_parser("ptt-start", help="Start Push-to-Talk recording (bind to key press)")
+    p_ptt_start.add_argument(
+        "--force",
+        action="store_true",
+        help="Record even if Omadive is not currently toggled ON in the bar",
+    )
+    p_ptt_start.add_argument(
+        "--autostart",
+        action="store_true",
+        help="Start daemon automatically if not running",
+    )
+
+    sub.add_parser("ptt-stop", help="Stop Push-to-Talk recording and execute command (bind to key release)")
+
+    p_mode = sub.add_parser("mode", help="Switch live activation mode between 'ptt' (Push-to-Talk) and 'vad' (always-on)")
+    p_mode.add_argument("value", choices=["ptt", "vad"], help="Activation mode")
+
     p_status = sub.add_parser("status", help="Show daemon status (or stream JSON updates with --watch)")
     p_status.add_argument("--json", action="store_true", help="Output status as JSON")
     p_status.add_argument("--watch", action="store_true", help="Continuously stream JSON-lines status updates")
@@ -306,6 +337,19 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_socket_action(config, args.command, autostart=args.autostart))
     if args.command in {"stop", "cancel"}:
         return asyncio.run(_cmd_socket_action(config, args.command, autostart=False))
+    if args.command == "ptt-start":
+        return asyncio.run(
+            _cmd_socket_action(
+                config,
+                "ptt_start",
+                autostart=args.autostart,
+                extra={"force": args.force},
+            )
+        )
+    if args.command == "ptt-stop":
+        return asyncio.run(_cmd_socket_action(config, "ptt_stop", autostart=False))
+    if args.command == "mode":
+        return asyncio.run(_cmd_socket_action(config, "set_mode", extra={"mode": args.value}))
     if args.command == "status":
         return asyncio.run(_cmd_status(config, watch=args.watch, as_json=args.json))
     if args.command == "run":

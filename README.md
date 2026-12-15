@@ -17,8 +17,11 @@
   - Lautstärke & Mute (`wpctl`), Mediensteuerung (`playerctl`), Benachrichtigungen (`notify-send`), URLs öffnen (`xdg-open`)
 - **Omarchy Statusleisten-Plugin (`plugin/omadive/`)**
   - Mikrofon-Icon direkt in der oberen Omarchy-Bar (Quickshell / QML)
-  - Linksklick toggelt Voice-Steuerung (startet den Daemon bei Bedarf automatisch), Rechtsklick stoppt sofort
-  - Live-Statusfarbe & Tooltip (*Inaktiv / Hört zu / Sprache erkannt / Arbeitet / Fehler*)
+  - Linksklick toggelt Voice-Control (startet den Daemon bei Bedarf automatisch), Rechtsklick stoppt sofort
+  - Live-Statusfarbe & Tooltip (*Inaktiv / Bereit [PTT] / Aufnahme / Arbeitet / Fehler*)
+- **Push-to-Talk (Standard) & VAD-Modus**
+  - Im Standardmodus **Push-to-Talk (`ptt`)** bleibt das Mikrofon komplett aus, bis die PTT-Taste gedrückt gehalten wird; zu kurze Drücke (< `350 ms`) und Stille werden lokal verworfen (0 Bytes an die KI)
+  - Optional jederzeit per `omadive mode vad` auf automatisches Dauer-Zuhören umschaltbar
 - **Provider-agnostische KI-Architektur (Start mit Gemini)**
   - Native Audio-zu-Tool-Calling-Pipeline mit **Google Gemini** (`google-genai`, Standard: `gemini-2.5-flash`)
   - Saubere `LLMProvider`- und `STTProvider`-Interfaces vorbereitet für OpenAI, Anthropic, OpenRouter sowie lokale Modelle (Ollama + lokales Whisper)
@@ -74,20 +77,40 @@ Das Plugin wird nach `~/.config/omarchy/plugins/webmatze.omadive` verlinkt und �
 omarchy plugin validate ./plugin/omadive
 ```
 
-### 4. Optional: Daemon per systemd & Hyprland-Shortcut einrichten
+### 4. Push-to-Talk & Hyprland-Shortcuts einrichten
+
+Trage deine bevorzugte Push-to-Talk-Taste in `~/.config/hypr/hyprland.lua` (Hyprland 0.55+) ein und lade mit `hyprctl reload` neu:
+
+```lua
+-- Option 1: F9 gedrückt halten (einzelne Taste, 100% zuverlässiges Press + Release)
+hl.bind("F9", hl.dsp.exec_cmd("omadive ptt-start"))
+hl.bind("F9", hl.dsp.exec_cmd("omadive ptt-stop"), { release = true })
+
+-- Option 2: ALT + SPACE gedrückt halten (ergonomisch wie Spotlight/Skydive; Space zuerst loslassen)
+hl.bind("ALT + SPACE", hl.dsp.exec_cmd("omadive ptt-start"))
+hl.bind("ALT + SPACE", hl.dsp.exec_cmd("omadive ptt-stop"), { release = true })
+
+-- Optional: Voice-Bar-Status umschalten & Not-Aus
+hl.bind("SUPER + V", hl.dsp.exec_cmd("omadive toggle --autostart"))
+hl.bind("SUPER + Escape", hl.dsp.exec_cmd("omadive cancel"))
+```
+
+*(Falls `~/.local/bin` in deiner Hyprland-Session nicht im `PATH` liegt, verwende den vollständigen Pfad `~/.local/bin/omadive` bzw. `/home/<user>/.local/bin/omadive`.)*
+
+Zwischen Push-to-Talk (`ptt`, Standard) und Dauer-Zuhören (`vad`) lässt sich jederzeit live wechseln:
+
+```bash
+omadive mode ptt   # Mikrofon öffnet nur beim Gedrückthalten der PTT-Taste
+omadive mode vad   # Automatisches Dauer-Zuhören per VAD
+```
+
+### 5. Optional: Daemon per systemd automatisch starten
 
 ```bash
 mkdir -p ~/.config/systemd/user
 cp contrib/omadive.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now omadive.service
-```
-
-Optionale Hyprland-Shortcuts (z. B. in `~/.config/hypr/bindings.conf`):
-
-```hyprlang
-bindd = SUPER, V, Omadive Voice Toggle, exec, omadive toggle --autostart
-bindd = SUPER, Escape, Omadive Stop, exec, omadive cancel
 ```
 
 ---

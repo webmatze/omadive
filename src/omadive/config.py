@@ -24,12 +24,14 @@ def default_socket_path() -> Path:
 
 
 class AudioConfig(BaseModel):
-    """PipeWire audio capture and speech endpointing configuration."""
+    """PipeWire audio capture, Push-to-Talk, and speech endpointing configuration."""
 
+    # Activation mode: "ptt" (Push-to-Talk, default) or "vad" (continuous voice detection)
+    activation_mode: Literal["ptt", "vad"] = "ptt"
     sample_rate: int = 16000
     channels: int = 1
     frame_ms: int = 20
-    # Minimum RMS amplitude (int16 scale 0..32767) to trigger speech onset
+    # Minimum RMS amplitude (int16 scale 0..32767) to trigger speech onset / validate PTT speech
     speech_threshold: int = 300
     # Minimum ratio above adaptive background noise floor to trigger speech onset
     noise_multiplier: float = 2.2
@@ -37,12 +39,18 @@ class AudioConfig(BaseModel):
     continue_ratio: float = 0.5
     # Pre-roll audio kept before speech onset (milliseconds)
     pre_roll_ms: int = 450
-    # Silence duration required to end an utterance (milliseconds)
+    # Silence duration required to end an utterance in VAD mode (milliseconds)
     silence_ms: int = 1600
-    # Minimum speech duration to send to AI (milliseconds)
+    # Minimum speech duration to send to AI in VAD mode (milliseconds)
     min_speech_ms: int = 250
-    # Maximum single utterance length (seconds)
+    # Maximum single utterance length in VAD mode (seconds)
     max_utterance_seconds: float = 25.0
+    # Minimum Push-to-Talk hold duration (discards accidental taps / short Ctrl+C chords)
+    ptt_min_ms: int = 350
+    # Require audible speech energy above speech_threshold before sending a PTT clip
+    ptt_require_speech: bool = True
+    # Safety cap for maximum Push-to-Talk recording length (seconds)
+    ptt_max_seconds: float = 25.0
     # Audio capture backend: "pw-record" (PipeWire native) or "parec" (pipewire-pulse)
     backend: Literal["pw-record", "parec"] = "pw-record"
     # Optional PipeWire node/target or Pulse source name (None = system default mic)
@@ -139,6 +147,10 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.safety.mode = env_safety.strip().lower()  # type: ignore[assignment]
     if env_sock := os.environ.get("OMADIVE_SOCKET"):
         cfg.socket_path = Path(env_sock.strip())
+    if env_mode := os.environ.get("OMADIVE_MODE"):
+        cfg.audio.activation_mode = env_mode.strip().lower()  # type: ignore[assignment]
+    if env_ptt_min := os.environ.get("OMADIVE_PTT_MIN_MS"):
+        cfg.audio.ptt_min_ms = int(env_ptt_min.strip())
     if env_pw_target := os.environ.get("OMADIVE_PW_TARGET"):
         cfg.audio.pw_target = env_pw_target.strip()
     if env_audio_backend := os.environ.get("OMADIVE_AUDIO_BACKEND"):

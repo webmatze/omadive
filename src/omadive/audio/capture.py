@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import contextlib
 import io
 import math
 import wave
@@ -232,3 +233,163 @@ async def stream_pipewire_utterances(config: AudioConfig) -> AsyncIterator[Audio
             except TimeoutError:
                 proc.kill()
                 await proc.wait()
+
+
+@dataclass(slots=True)
+class PushToTalkClip:
+    """Recorded Push-to-Talk audio segment with local speech/duration validation."""
+
+    wav_bytes: bytes
+    duration_ms: int
+    peak_rms: float
+    discard_reason: str | None = None
+
+    @property
+    def should_send(self) -> bool:
+        return self.discard_reason is None and bool(self.wav_bytes)
+
+
+def evaluate_ptt_pcm(pcm_bytes: bytes, config: AudioConfig) -> PushToTalkClip:
+    """Validate raw PCM recorded during Push-to-Talk before sending anything to an AI service."""
+    bytes_per_sec = config.sample_rate * config.channels * 2
+    duration_ms = int((len(pcm_bytes) / bytes_per_sec) * 1000) if bytes_per_sec > 0 else 0
+
+    frame_bytes = max(2, int(bytes_per_sec * (config.frame_ms / 1000.0)))
+    peak_rms = 0.0
+    for offset in range(0, len(pcm_bytes), frame_bytes):
+        rms = frame_rms(pcm_bytes[offset : offset + frame_bytes])
+        if rms > peak_rms:
+            peak_rms = rms
+
+    if duration_ms < config.ptt_min_ms:
+        return PushToTalkClip(
+            wav_bytes=b"",
+            duration_ms=duration_ms,
+            peak_rms=peak_rms,
+            discard_reason="too_short",
+        )
+
+    if config.ptt_require_speech and peak_rms < float(config.speech_threshold):
+        return PushToTalkClip(
+            wav_bytes=b"",
+            duration_ms=duration_ms,
+            peak_rms=peak_rms,
+            discard_reason="silence",
+        )
+
+    wav = pcm_to_wav(pcm_bytes, sample_rate=config.sample_rate, channels=config.channels)
+    return PushToTalkClip(
+        wav_bytes=wav,
+        duration_ms=duration_ms,
+        peak_rms=peak_rms,
+        discard_reason=None,
+    )
+
+
+class PushToTalkRecorder:
+    """Starts PipeWire recording on key-press and stops cleanly on key-release."""
+
+    def __init__(self, config: AudioConfig) -> None:
+        self.config = config
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._buffer = bytearray()
+        self._max_bytes = int(
+            config.sample_rate * config.channels * 2 * config.ptt_max_seconds
+        )
+        self._error: str | None = None
+
+    @property
+    def is_recording(self) -> bool:
+        return self._proc is not None and self._reader_task is not None
+
+    async def start(self) -> None:
+        if self.is_recording:
+            return
+        self._buffer.clear()
+        self._error = None
+        cmd = build_capture_command(self.config)
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            raise RuntimeError(
+                f"{cmd[0]} not found. Ensure PipeWire (pipewire / pipewire-pulse) is installed."
+            ) from exc
+
+        self._reader_task = asyncio.create_task(self._read_loop(), name="omadive-ptt-reader")
+
+    async def _read_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        try:
+            while len(self._buffer) < self._max_bytes:
+                chunk = await proc.stdout.read(4096)
+                if not chunk:
+                    break
+                remaining = self._max_bytes - len(self._buffer)
+                self._buffer.extend(chunk[:remaining])
+        except asyncio.CancelledError:
+            raise
+
+    async def stop(self) -> PushToTalkClip:
+        proc = self._proc
+        reader = self._reader_task
+        self._proc = None
+        self._reader_task = None
+
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=0.4)
+            except TimeoutError:
+                proc.kill()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=0.5)
+
+        if reader is not None:
+            if not reader.done():
+                reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reader
+
+        if proc is not None and proc.stderr is not None:
+            stderr_out = b""
+            with contextlib.suppress(TimeoutError):
+                stderr_out = await asyncio.wait_for(proc.stderr.read(), timeout=0.3)
+            if proc.returncode not in (0, None, -15, -9, -2) and stderr_out:
+                detail = stderr_out.decode(errors="replace").strip()
+                if "no target node available" in detail.lower():
+                    raise RuntimeError(
+                        "Kein aktives Mikrofon / Audio-Eingabegerät in PipeWire gefunden "
+                        f"({detail}). Prüfe `omadive audio-sources` oder `wpctl status`."
+                    )
+                raise RuntimeError(f"Audio-Aufnahme fehlgeschlagen ({proc.returncode}): {detail}")
+
+        return evaluate_ptt_pcm(bytes(self._buffer), self.config)
+
+    async def cancel(self) -> None:
+        proc = self._proc
+        reader = self._reader_task
+        self._proc = None
+        self._reader_task = None
+        self._buffer.clear()
+
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+
+        if reader is not None:
+            if not reader.done():
+                reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reader

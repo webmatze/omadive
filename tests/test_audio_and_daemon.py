@@ -13,7 +13,15 @@ from typing import Any
 import pytest
 
 from omadive.agent import DesktopAgent
-from omadive.audio.capture import AudioEvent, SpeechSegmenter, build_capture_command, frame_rms, pcm_to_wav
+from omadive.audio.capture import (
+    AudioEvent,
+    PushToTalkClip,
+    SpeechSegmenter,
+    build_capture_command,
+    evaluate_ptt_pcm,
+    frame_rms,
+    pcm_to_wav,
+)
 from omadive.config import AudioConfig, OmadiveConfig
 from omadive.daemon import OmadiveDaemon, send_daemon_command
 from omadive.providers.base import LLMProvider, Message, ProviderTurn, ToolCall
@@ -128,7 +136,7 @@ class StubLLM(LLMProvider):
 @pytest.mark.asyncio
 async def test_daemon_socket_toggle_text_subscribe_and_voice(tmp_path: Path) -> None:
     sock_path = tmp_path / "omadive.sock"
-    cfg = OmadiveConfig(socket_path=sock_path)
+    cfg = OmadiveConfig(socket_path=sock_path, audio=AudioConfig(activation_mode="vad"))
 
     reg = ToolRegistry()
     calls: list[str] = []
@@ -191,5 +199,111 @@ async def test_daemon_socket_toggle_text_subscribe_and_voice(tmp_path: Path) -> 
 
         sub_writer.close()
         await sub_writer.wait_closed()
+    finally:
+        await daemon.close()
+
+
+def test_evaluate_ptt_pcm_discards_short_or_silent_and_accepts_speech() -> None:
+    cfg = AudioConfig(sample_rate=16000, speech_threshold=300, ptt_min_ms=350, ptt_require_speech=True)
+
+    # 100ms speech (like accidental Ctrl+C tap) -> discarded locally
+    short_pcm = _make_sine_frame(2000, samples=1600)
+    short_clip = evaluate_ptt_pcm(short_pcm, cfg)
+    assert not short_clip.should_send
+    assert short_clip.discard_reason == "too_short"
+
+    # 600ms silence (holding Ctrl while scrolling) -> discarded locally
+    silent_pcm = _make_sine_frame(20, samples=9600)
+    silent_clip = evaluate_ptt_pcm(silent_pcm, cfg)
+    assert not silent_clip.should_send
+    assert silent_clip.discard_reason == "silence"
+
+    # 600ms clear speech -> accepted & wrapped as WAV
+    speech_pcm = _make_sine_frame(2000, samples=9600)
+    good_clip = evaluate_ptt_pcm(speech_pcm, cfg)
+    assert good_clip.should_send
+    assert good_clip.wav_bytes.startswith(b"RIFF")
+    assert good_clip.duration_ms == 600
+
+
+@pytest.mark.asyncio
+async def test_daemon_ptt_mode_only_records_when_armed_and_held(tmp_path: Path) -> None:
+    sock_path = tmp_path / "omadive-ptt.sock"
+    cfg = OmadiveConfig(socket_path=sock_path, audio=AudioConfig(activation_mode="ptt"))
+
+    reg = ToolRegistry()
+    calls: list[str] = []
+
+    async def fake_state() -> dict[str, Any]:
+        return {"active_workspace": {"id": 1}, "windows": []}
+
+    async def fake_fs(mode: str = "full") -> dict[str, Any]:
+        calls.append(f"fullscreen:{mode}")
+        return {"mode": mode}
+
+    reg.register(name="get_desktop_state", description="state", parameters={"type": "object", "properties": {}}, handler=fake_state, risk=ToolRisk.READ)
+    reg.register(name="toggle_fullscreen", description="fs", parameters={"type": "object", "properties": {"mode": {"type": "string"}}}, handler=fake_fs, risk=ToolRisk.ACTION)
+
+    recorder_starts = 0
+    next_clip = PushToTalkClip(
+        wav_bytes=pcm_to_wav(_make_sine_frame(2000, samples=9600)),
+        duration_ms=600,
+        peak_rms=1400.0,
+    )
+
+    class FakePTTRecorder:
+        def __init__(self, _audio_cfg: AudioConfig) -> None:
+            self.is_recording = False
+
+        async def start(self) -> None:
+            nonlocal recorder_starts
+            recorder_starts += 1
+            self.is_recording = True
+
+        async def stop(self) -> PushToTalkClip:
+            self.is_recording = False
+            return next_clip
+
+        async def cancel(self) -> None:
+            self.is_recording = False
+
+    agent = DesktopAgent(config=cfg, registry=reg, llm_provider=StubLLM())
+    daemon = OmadiveDaemon(cfg, registry=reg, agent=agent, ptt_recorder_factory=FakePTTRecorder)
+    await daemon.start()
+
+    try:
+        # While OFF, ptt_start MUST be ignored and never open the microphone
+        ignored = await send_daemon_command(sock_path, {"cmd": "ptt_start"})
+        assert ignored["ok"] and ignored["ignored"] is True
+        assert recorder_starts == 0
+
+        # Toggle ON -> armed (still 0 microphone starts!)
+        armed = await send_daemon_command(sock_path, {"cmd": "toggle"})
+        assert armed["ok"] and armed["status"]["state"] == "armed"
+        assert recorder_starts == 0
+
+        # Hold PTT key -> recording starts
+        rec = await send_daemon_command(sock_path, {"cmd": "ptt_start"})
+        assert rec["ok"] and rec["recording"] is True
+        assert rec["status"]["state"] == "recording"
+        assert recorder_starts == 1
+
+        # Release PTT key -> clip sent -> tool executes -> back to armed
+        stop_res = await send_daemon_command(sock_path, {"cmd": "ptt_stop"})
+        assert stop_res["ok"] and stop_res["sent"] is True
+
+        for _ in range(30):
+            if "fullscreen:maximize" in calls:
+                break
+            await asyncio.sleep(0.05)
+        assert "fullscreen:maximize" in calls
+
+        # Silent clip -> discarded locally without invoking LLM/tool again
+        next_clip = PushToTalkClip(wav_bytes=b"", duration_ms=500, peak_rms=20.0, discard_reason="silence")
+        await send_daemon_command(sock_path, {"cmd": "ptt_start"})
+        silent_res = await send_daemon_command(sock_path, {"cmd": "ptt_stop"})
+        assert silent_res["ok"] and silent_res["sent"] is False
+        assert silent_res["discard_reason"] == "silence"
+        assert len(calls) == 1
     finally:
         await daemon.close()
