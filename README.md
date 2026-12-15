@@ -117,6 +117,8 @@ systemctl --user enable --now omadive.service
 
 ## Verwendung
 
+> Eine vollständige Sammlung mit Sprachbefehlen für den Alltag findest du in [EXAMPLES.md](EXAMPLES.md).
+
 ```bash
 # Alle verfügbaren Desktop-Tools anzeigen
 omadive tools
