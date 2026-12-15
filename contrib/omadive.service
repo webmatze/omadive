@@ -1,0 +1,14 @@
+[Unit]
+Description=Omadive Voice Control Daemon for Omarchy (Hyprland)
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/omadive daemon
+Restart=on-failure
+RestartSec=2
+EnvironmentFile=-%h/.config/omadive/.env
+
+[Install]
+WantedBy=graphical-session.target

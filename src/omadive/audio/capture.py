@@ -1,0 +1,234 @@
+"""PipeWire audio capture and pure-Python speech segmentation (VAD)."""
+
+from __future__ import annotations
+
+import array
+import asyncio
+import io
+import math
+import wave
+from collections import deque
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Literal
+
+from omadive.config import AudioConfig
+
+
+def frame_rms(pcm_frame: bytes) -> float:
+    """Compute RMS amplitude for a 16-bit signed little-endian PCM frame."""
+    if len(pcm_frame) < 2:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm_frame[: len(pcm_frame) - (len(pcm_frame) % 2)])
+    if not samples:
+        return 0.0
+    sum_sq = sum(s * s for s in samples)
+    return math.sqrt(sum_sq / len(samples))
+
+
+def pcm_to_wav(pcm_bytes: bytes, *, sample_rate: int = 16000, channels: int = 1) -> bytes:
+    """Wrap raw 16-bit little-endian PCM bytes in a standard WAV container."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)  # 16-bit signed PCM
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+@dataclass(slots=True)
+class AudioEvent:
+    """Event emitted by the speech segmenter / audio capture stream."""
+
+    kind: Literal["speech_start", "utterance"]
+    wav_bytes: bytes = b""
+    duration_ms: int = 0
+
+
+class SpeechSegmenter:
+    """Adaptive energy-based speech detector with pre-roll and silence endpointing."""
+
+    def __init__(self, config: AudioConfig) -> None:
+        self.config = config
+        self.frame_bytes = int(config.sample_rate * config.channels * 2 * (config.frame_ms / 1000.0))
+        pre_roll_frames = max(1, int(config.pre_roll_ms / config.frame_ms))
+        self._pre_roll: deque[bytes] = deque(maxlen=pre_roll_frames)
+        self._silence_limit_frames = max(1, int(config.silence_ms / config.frame_ms))
+        self._min_speech_frames = max(1, int(config.min_speech_ms / config.frame_ms))
+        self._max_frames = max(1, int((config.max_utterance_seconds * 1000.0) / config.frame_ms))
+
+        self._noise_floor: float = float(config.speech_threshold) * 0.35
+        self._in_speech: bool = False
+        self._speech_frames: list[bytes] = []
+        self._active_speech_count: int = 0
+        self._trailing_silence: int = 0
+
+    def reset(self) -> None:
+        self._pre_roll.clear()
+        self._in_speech = False
+        self._speech_frames.clear()
+        self._active_speech_count = 0
+        self._trailing_silence = 0
+
+    @property
+    def dynamic_threshold(self) -> float:
+        return max(float(self.config.speech_threshold), self._noise_floor * self.config.noise_multiplier)
+
+    @property
+    def continue_threshold(self) -> float:
+        """Lower hysteresis threshold while already inside speech so soft syllables stay active."""
+        return max(
+            float(self.config.speech_threshold) * self.config.continue_ratio,
+            self._noise_floor * max(1.35, self.config.noise_multiplier * 0.65),
+        )
+
+    def feed(self, pcm_frame: bytes) -> list[AudioEvent]:
+        """Feed one PCM frame and return any speech_start / utterance events triggered."""
+        events: list[AudioEvent] = []
+        rms = frame_rms(pcm_frame)
+
+        if not self._in_speech:
+            is_speech = rms >= self.dynamic_threshold
+            if is_speech:
+                self._pre_roll.append(pcm_frame)
+                self._in_speech = True
+                self._speech_frames = list(self._pre_roll)
+                self._active_speech_count = 1
+                self._trailing_silence = 0
+                events.append(AudioEvent(kind="speech_start"))
+                return events
+
+            # Smoothly track background noise floor only during non-speech frames.
+            self._noise_floor = (0.95 * self._noise_floor) + (0.05 * rms)
+            self._pre_roll.append(pcm_frame)
+            return events
+
+        # Currently inside a speech segment (use lower hysteresis threshold to avoid mid-sentence cutoffs)
+        is_continuing = rms >= self.continue_threshold
+        self._speech_frames.append(pcm_frame)
+        if is_continuing:
+            self._active_speech_count += 1
+            self._trailing_silence = 0
+        else:
+            self._trailing_silence += 1
+
+        reached_silence = self._trailing_silence >= self._silence_limit_frames
+        reached_max = len(self._speech_frames) >= self._max_frames
+
+        if reached_silence or reached_max:
+            utterance = self._finalize_utterance()
+            if utterance is not None:
+                events.append(utterance)
+
+        return events
+
+    def flush(self) -> AudioEvent | None:
+        """Flush any in-progress utterance (e.g. when stopping recording)."""
+        if not self._in_speech:
+            return None
+        return self._finalize_utterance()
+
+    def _finalize_utterance(self) -> AudioEvent | None:
+        frames = self._speech_frames
+        speech_count = self._active_speech_count
+        self._in_speech = False
+        self._speech_frames = []
+        self._active_speech_count = 0
+        self._trailing_silence = 0
+        self._pre_roll.clear()
+
+        if speech_count < self._min_speech_frames:
+            return None
+
+        pcm = b"".join(frames)
+        wav = pcm_to_wav(
+            pcm,
+            sample_rate=self.config.sample_rate,
+            channels=self.config.channels,
+        )
+        duration_ms = len(frames) * self.config.frame_ms
+        return AudioEvent(kind="utterance", wav_bytes=wav, duration_ms=duration_ms)
+
+
+def build_capture_command(config: AudioConfig) -> list[str]:
+    """Build the subprocess command for raw 16-bit PCM microphone capture."""
+    if config.backend == "parec":
+        cmd = [
+            "parec",
+            "--raw",
+            "--format=s16le",
+            f"--rate={config.sample_rate}",
+            f"--channels={config.channels}",
+            "--latency-msec=40",
+        ]
+        if config.pw_target:
+            cmd.append(f"--device={config.pw_target}")
+        return cmd
+
+    cmd = [
+        "pw-record",
+        "--raw",
+        "--format",
+        "s16",
+        "--rate",
+        str(config.sample_rate),
+        "--channels",
+        str(config.channels),
+    ]
+    if config.pw_target:
+        cmd.extend(["--target", config.pw_target])
+    cmd.append("-")
+    return cmd
+
+
+async def stream_pipewire_utterances(config: AudioConfig) -> AsyncIterator[AudioEvent]:
+    """Capture live audio from PipeWire (`pw-record --raw` or `parec --raw`) and yield speech events."""
+    segmenter = SpeechSegmenter(config)
+    cmd = build_capture_command(config)
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"{cmd[0]} not found. Ensure PipeWire (pipewire / pipewire-pulse) is installed."
+        ) from exc
+
+    assert proc.stdout is not None
+    try:
+        while True:
+            chunk = await proc.stdout.readexactly(segmenter.frame_bytes)
+            for event in segmenter.feed(chunk):
+                yield event
+    except asyncio.IncompleteReadError:
+        trailing = segmenter.flush()
+        if trailing is not None:
+            yield trailing
+        stderr_out = b""
+        if proc.stderr is not None:
+            stderr_out = await proc.stderr.read()
+        rc = await proc.wait()
+        if rc not in (0, -15, -2) and stderr_out:
+            detail = stderr_out.decode(errors="replace").strip()
+            if "no target node available" in detail.lower():
+                raise RuntimeError(
+                    "Kein aktives Mikrofon / Audio-Eingabegerät in PipeWire gefunden "
+                    f"({detail}).\n"
+                    "Prüfe verfügbare Quellen mit `omadive audio-sources` oder `wpctl status` "
+                    "und setze bei Bedarf OMADIVE_PW_TARGET=<source> (oder OMADIVE_AUDIO_BACKEND=parec)."
+                ) from None
+            raise RuntimeError(f"{cmd[0]} exited ({rc}): {detail}") from None
+    finally:
+        if proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()

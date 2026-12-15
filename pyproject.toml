@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "omadive"
+version = "0.1.0"
+description = "Voice-controlled desktop assistant and MCP server for Omarchy (Hyprland/Wayland)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "google-genai>=1.10.0",
+    "mcp>=1.9.0",
+    "pydantic>=2.10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+]
+# Future provider extras (prepared for Phase 1.5 / local mode):
+openai = ["openai>=1.60.0"]
+anthropic = ["anthropic>=0.45.0"]
+local = ["faster-whisper>=1.1.0", "httpx>=0.28.0"]
+
+[project.scripts]
+omadive = "omadive.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/omadive"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

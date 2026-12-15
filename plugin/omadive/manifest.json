@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "webmatze.omadive",
+  "name": "Omadive Voice Control",
+  "version": "0.1.0",
+  "author": "webmatze",
+  "description": "Toggle real-time AI voice control for Omarchy (Hyprland) from the top bar",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Omadive",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "omadiveCommand": "omadive"
+    },
+    "schema": [
+      {
+        "key": "omadiveCommand",
+        "type": "string",
+        "label": "Omadive CLI command"
+      }
+    ]
+  }
+}

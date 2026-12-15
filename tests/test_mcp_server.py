@@ -1,0 +1,86 @@
+"""End-to-end MCP protocol tests using in-memory client/server streams."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+from typing import Any
+
+import pytest
+from mcp.client.session import ClientSession
+from mcp.shared.memory import create_client_server_memory_streams
+
+from omadive.mcp_server import create_mcp_http_app, create_mcp_server
+from omadive.tools import create_default_registry
+from omadive.tools import hyprland as hypr_mod
+
+
+def test_mcp_http_app_builds_cleanly() -> None:
+    app = create_mcp_http_app(path="/mcp")
+    assert any(getattr(r, "path", None) == "/mcp" for r in app.routes)
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_end_to_end_tools_and_resources(monkeypatch: pytest.MonkeyPatch) -> None:
+    dispatched: list[list[str]] = []
+
+    async def fake_run(cmd: list[str], **_kwargs: Any) -> tuple[int, str, str]:
+        dispatched.append(cmd)
+        if cmd[:2] == ["hyprctl", "-j"]:
+            if cmd[2] == "workspaces":
+                return 0, json.dumps([{"id": 1, "name": "1", "monitor": "DP-1", "windows": 2}]), ""
+            if cmd[2] == "activeworkspace":
+                return 0, json.dumps({"id": 1, "name": "1"}), ""
+            if cmd[2] == "clients":
+                return 0, json.dumps([]), ""
+            if cmd[2] == "monitors":
+                return 0, json.dumps([]), ""
+            if cmd[2] == "activewindow":
+                return 0, json.dumps({}), ""
+        return 0, "ok", ""
+
+    monkeypatch.setattr(hypr_mod, "run_subprocess", fake_run)
+
+    registry = create_default_registry()
+    server = create_mcp_server(registry)
+
+    async with create_client_server_memory_streams() as (client_streams, server_streams):
+        client_read, client_write = client_streams
+        server_read, server_write = server_streams
+
+        server_task = asyncio.create_task(
+            server.run(server_read, server_write, server.create_initialization_options())
+        )
+        try:
+            async with ClientSession(client_read, client_write) as session:
+                init_res = await session.initialize()
+                assert init_res.server_info.name == "omadive"
+
+                # 1. Every registered tool is exposed via MCP
+                tools_res = await session.list_tools()
+                tool_names = {t.name for t in tools_res.tools}
+                assert tool_names == set(registry.names())
+                assert "move_window_to_workspace" in tool_names
+                assert "resize_window" in tool_names
+
+                # 2. Tool invocation executes through ToolRegistry
+                call_res = await session.call_tool("switch_workspace", {"target": "4"})
+                assert not call_res.is_error
+                assert call_res.structured_content is not None
+                assert call_res.structured_content["ok"] is True
+                assert ["hyprctl", "dispatch", 'hl.dsp.focus({ workspace = "4" })'] in dispatched
+
+                # 3. Resources list & live read work over MCP
+                resources_res = await session.list_resources()
+                uris = {str(r.uri) for r in resources_res.resources}
+                assert "omadive://state/desktop" in uris
+                assert "omadive://state/workspaces" in uris
+
+                read_res = await session.read_resource("omadive://state/workspaces")
+                parsed = json.loads(read_res.contents[0].text)
+                assert parsed["active_workspace_id"] == 1
+        finally:
+            server_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await server_task
