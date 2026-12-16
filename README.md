@@ -1,156 +1,177 @@
-# Omadive
+<div align="center">
 
-**Omadive** brings real-time voice control (inspired by OpenAI Skydive and Freefall) directly to **Omarchy Linux (Hyprland / Wayland)** — complete with a native top-bar toggle widget and a full **MCP (Model Context Protocol) server**, allowing external AI agents (Claude Code, Gemini CLI, Antigravity, Cursor, etc.) to control your desktop as well.
+# 🎙️ Omadive
 
-## Phase 1 Features
+### Talk. Your Omarchy desktop moves.
 
-- **Hyprland Window & Workspace Control (`hyprctl` Lua API / 0.55+)**
-  - Launch apps (including friendly aliases like `browser`, `terminal`, `files`, `calculator`, optionally on a target workspace and/or silently in the background)
-  - Switch workspaces (`1..10`, `next`, `previous`, `empty`)
-  - Focus windows by app class, title, address, or direction
-  - Move windows to other workspaces (following or silently)
-  - Resize windows using presets (`larger`, `smaller`, `wider`, `narrower`, `taller`, `shorter`) or pixel deltas
-  - Move/swap tiled windows, toggle split, float & center, fullscreen/maximize, pin, and close windows
-- **Keyboard & Clipboard (Wayland)**
-  - Dictate / type text (`wtype`), send keyboard shortcuts (`ctrl+c`, `ctrl+shift+t`, `Return`, …), and read/write the Wayland clipboard (`wl-copy` / `wl-paste`)
-- **System & Media**
-  - Volume & mute (`wpctl`), media playback (`playerctl`), desktop notifications (`notify-send`), and opening URLs (`xdg-open`)
-- **Omarchy Top-Bar Plugin (`plugin/omadive/`)**
-  - Native microphone icon right in the Omarchy status bar (Quickshell / QML)
-  - Left-click toggles voice control (auto-starting the daemon when needed); right-click immediately stops/cancels
-  - Live color status indicator and tooltip (*Inactive / Ready [PTT] / Recording / Working / Error*)
-- **Push-to-Talk (Default) & Continuous VAD Mode**
-  - In **Push-to-Talk (`ptt`)** mode (default), the microphone stays completely off until you hold your PTT key; accidental short taps (< `350 ms`) and silent holds are discarded locally (0 bytes sent to AI)
-  - Switch to continuous Voice Activity Detection (`vad`) anytime via `omadive mode vad`
-- **Provider-Agnostic AI Architecture (Starting with Gemini)**
-  - Native audio-to-tool-calling pipeline with **Google Gemini** (`google-genai`, default: `gemini-2.5-flash`)
-  - Clean `LLMProvider` and `STTProvider` interfaces ready for OpenAI, Anthropic, OpenRouter, and local offline models (Ollama + local Whisper)
-- **MCP Server (`omadive mcp`)**
-  - Dynamically exposes **every** registered desktop tool and live desktop state resources (`omadive://state/desktop`, `windows`, `workspaces`) over **stdio** and **Streamable HTTP**.
+**Real-time voice control and MCP desktop automation for [Omarchy Linux](https://omarchy.org) (Hyprland / Wayland)** — inspired by OpenAI Skydive & Freefall, built from the ground up for Linux, privacy-first Push-to-Talk, and any AI provider.
 
-> **Planned for Phase 2:** Screen vision (`grim` / PipeWire screencopy), mouse control (click/scroll/drag via `wlr-virtual-pointer` / `ydotool`), visual overlay feedback, plus OpenAI, Anthropic, and fully local offline mode (Ollama + faster-whisper).
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![Omarchy / Hyprland](https://img.shields.io/badge/Omarchy-Hyprland%200.55%2B-89b4fa)](https://omarchy.org)
+[![MCP Compatible](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-a6e3a1)](https://modelcontextprotocol.io)
+[![Status: Phase 1 Live](https://img.shields.io/badge/Status-Phase%201%20Live-brightgreen)](#-roadmap)
+
+[Why Omadive](#-why-omadive) · [What You Can Say](#-just-say-it) · [60-Second Quick Start](#-60-second-quick-start) · [MCP Server](#-built-in-mcp-server) · [Architecture](#-architecture) · [Roadmap](#-roadmap)
+
+</div>
 
 ---
 
-## Installation & Setup
+## ✨ Why Omadive?
 
-### 1. Install Dependencies (with `uv`)
+OpenAI's **Skydive** showed what real-time voice control feels like — locked to macOS and a ChatGPT Pro subscription. **Freefall** brought bring-your-own-AI to macOS.
+
+**Omadive brings it natively to Omarchy Linux** — and takes advantage of what makes Hyprland special:
+
+- ⚡ **Deterministic Hyprland IPC first, pixels second:** Window management, workspaces, app launching, resizing, splits, floating, and audio run directly over Hyprland's Lua IPC (`hyprctl` JSON state + `hl.dsp.*`) — **no screenshots, no coordinate guessing, sub-second execution.**
+- 🔒 **Privacy-first Push-to-Talk by default:** Your microphone stays **100% off** until you hold your PTT key (`F9` or `ALT + SPACE`). Accidental taps (< `350 ms`) and silent holds are discarded locally — **0 bytes ever leave your machine.**
+- 🟢 **Native Omarchy Top-Bar Widget:** A Quickshell / QML icon right in your status bar shows live state at a glance (*Off · Ready · Recording · Working · Error*). Left-click toggles; right-click is an instant kill-switch.
+- 🔌 **Built-in MCP Server (`stdio` + Streamable HTTP):** Every single desktop tool is automatically exposed via the **Model Context Protocol** — so Claude Code, Gemini CLI, Antigravity, Cursor, or your own agents can drive your desktop too.
+- 🧠 **Bring Your Own AI (Cloud or 100% Local):** Live today with **Google Gemini** (native audio-to-tool-calling in one roundtrip), with a provider-agnostic architecture built for **OpenAI, Anthropic, OpenRouter, and fully local Ollama + Whisper**.
+
+### How Omadive Compares
+
+| Feature | OpenAI Skydive | Freefall | **Omadive** |
+|---|:---:|:---:|:---:|
+| **Operating System** | macOS 26+ | macOS | **Omarchy Linux (Hyprland / Wayland)** |
+| **Native Window Manager IPC** | Accessibility / Pixels | Accessibility / Pixels | **Hyprland JSON + Lua IPC (`hl.dsp.*`)** |
+| **Native Top-Bar Integration** | ChatGPT Overlay | macOS Menu Bar | **Omarchy Quickshell Plugin (`BarWidget.qml`)** |
+| **Push-to-Talk Privacy Guard** | Always-on stream | Voice / Text | **Mic off until held + local silence filter** |
+| **Bring Your Own AI Model** | ❌ OpenAI only | ✅ Multi-provider | **✅ Gemini now · OpenAI / Claude / Local soon** |
+| **100% Local / Offline Stack** | ❌ | ✅ Ollama / vLLM | **🔜 Ollama / vLLM + faster-whisper** |
+| **Built-in MCP Server** | ❌ | ❌ | **✅ `stdio` + Streamable HTTP (23 tools + state)** |
+| **Screen Vision & Mouse Control** | ✅ Real-time video | ✅ Screenshots + clicks | **🔜 Phase 2 (`grim` + Wayland virtual pointer)** |
+| **License** | Proprietary (Pro tier) | MIT | **MIT (Open Source)** |
+
+---
+
+## 🗣️ Just Say It
+
+Hold `F9` (or `ALT + SPACE`), speak naturally in **English, German, or any language your model supports**, and let go:
+
+> *"Open the browser on workspace 2 and maximize it."*
+>
+> *"Send the terminal silently to workspace 5 and make this window wider."*
+>
+> *"Focus Firefox, press Control T, and open github.com."*
+>
+> *"Toggle floating, make the window smaller, and pin it across all workspaces."*
+>
+> *"Set volume to 40 percent, pause the music, and focus my editor."*
+>
+> *"Type git status and press enter."*
+
+👉 Browse **40+ ready-to-use voice commands** in [**EXAMPLES.md**](EXAMPLES.md).
+
+---
+
+## 🧩 What Works Today (23 Desktop Tools)
+
+| Category | Capabilities | Backend |
+|---|---|---|
+| **Windows & Workspaces** | Open apps (even single-instance browsers on any workspace, following or silently), switch workspaces (`1..10`, `next`, `prev`, `empty`), focus by app/title/direction, move & swap tiled windows, resize by presets or exact pixels, float & center, fullscreen/maximize, toggle split, pin, close | Hyprland Lua IPC (`hyprctl`) |
+| **Desktop Awareness** | Live JSON snapshot of active window, open windows, workspaces, and monitors injected on every turn | `hyprctl -j` |
+| **Keyboard & Clipboard** | Dictate/type UTF-8 text (with optional Enter), send key chords (`ctrl+shift+t`, `alt+Tab`, `Escape`), read & write system clipboard | `wtype`, `wl-copy`, `wl-paste` |
+| **Audio, Media & Web** | Absolute/relative volume (`+10%`, `-15%`), mute/toggle, play/pause/next/previous, desktop notifications, open URLs | `wpctl`, `playerctl`, `notify-send`, `xdg-open` |
+| **Safety & Control** | `--dry-run` planning mode, destructive-action guardrails, instant right-click / hotkey cancel | Built-in `ToolRegistry` |
+
+---
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart LR
+    Bar["Omarchy Top Bar (Quickshell QML)"] <-->|Unix Socket JSON-Lines| Daemon["Omadive Daemon (asyncio)"]
+    PTT["Hyprland Keybind (F9 / ALT+SPACE)"] -->|ptt-start / ptt-stop| Daemon
+    Mic["PipeWire Mic (pw-record / parec)"] -->|PCM only while held| Daemon
+    Daemon --> Agent["Desktop Agent + Live Hyprland Snapshot"]
+    Agent <--> Providers["AI Providers (Gemini, OpenAI, Claude, Ollama)"]
+    Agent --> Registry["Canonical Tool Registry (23 Tools + Safety)"]
+    MCP["External AI Agents (Claude Code, Gemini CLI, Cursor)"] <-->|MCP stdio / HTTP| MCPServer["Omadive MCP Server"]
+    MCPServer --> Registry
+    Registry --> OS["Omarchy Desktop (Hyprland IPC, wtype, wl-copy, wpctl)"]
+```
+
+One canonical `ToolRegistry` powers **both** your live voice assistant and the **MCP server** — every new tool added in Phase 2 (screen vision, mouse clicks, scrolling) automatically becomes available to voice *and* external AI agents at once.
+
+---
+
+## 🚀 60-Second Quick Start
+
+### Prerequisites
+
+- **Omarchy Linux** (Hyprland 0.55+ Lua API & Quickshell)
+- **PipeWire** (`pw-record` / `wpctl`), `wtype`, `wl-copy`, `playerctl` (pre-installed on Omarchy)
+- **[`uv`](https://docs.astral.sh/uv/)** (Python 3.11+)
+- A **Google Gemini API key** (free tier works great with `gemini-3.5-flash-lite`)
+
+### 1. Clone & Install
 
 ```bash
-uv sync
-# Optional: install `omadive` globally on PATH (recommended for the bar plugin & Hyprland binds)
+git clone https://github.com/webmatze/omadive.git
+cd omadive
 uv tool install --editable .
 ```
 
-### 2. Configure Your Gemini API Key
+### 2. Add Your Gemini API Key
 
 ```bash
 mkdir -p ~/.config/omadive
 cp .env.example ~/.config/omadive/.env
-# Add your GEMINI_API_KEY=... to ~/.config/omadive/.env (or ./.env in this repo)
+# Edit ~/.config/omadive/.env and set GEMINI_API_KEY=...
 ```
 
-Optionally create `~/.config/omadive/config.toml`:
-
-```toml
-language = "en" # or "de", "auto", etc.
-
-[provider]
-provider = "gemini"
-model = "gemini-2.5-flash"
-temperature = 0.1
-
-[audio]
-activation_mode = "ptt" # "ptt" (Push-to-Talk) | "vad" (always-on)
-ptt_min_ms = 350
-
-[safety]
-mode = "standard" # "standard" | "dry-run" | "permissive"
-allow_close_window = true
-notify_on_action = false
-```
-
-### 3. Install & Enable the Omarchy Bar Plugin
+### 3. Install the Omarchy Top-Bar Icon
 
 ```bash
 omadive install-plugin --enable
 omarchy-restart-shell
 ```
 
-This links the plugin to `~/.config/omarchy/plugins/webmatze.omadive`, rescans plugins in `omarchy-shell`, enables it, and places it in the right bar section. You can validate the plugin manifest anytime with:
+Click the new microphone icon in your top bar to arm Omadive:
 
-```bash
-omarchy plugin validate ./plugin/omadive
-```
+| Bar Icon Color | State | Meaning |
+|---|---|---|
+| Theme default (`󰍭`) | `off` / `stopped` | Inactive — microphone disabled |
+| 🔵 Blue (`󰍬`) | `armed` / `listening` | Ready (in PTT mode, mic is **still off** until you hold your key) |
+| 🟢 Green (`󰍬`) | `recording` / `speech` | Actively recording your voice command |
+| 🟡 Yellow (`󰔟`) | `thinking` / `executing` | AI planning & executing desktop actions |
+| 🔴 Red (`󰍭`) | `error` | Error (hover tooltip for details) |
 
-### 4. Set Up Push-to-Talk Hyprland Keybindings
+> **Left-click:** Toggle On/Off (auto-starts daemon) · **Right-click:** Instant stop / cancel
 
-Add your preferred Push-to-Talk keybinding to `~/.config/hypr/hyprland.lua` (Hyprland 0.55+) and reload with `hyprctl reload`:
+### 4. Add Push-to-Talk to `~/.config/hypr/hyprland.lua`
 
 ```lua
 -- Option 1: Hold F9 to speak (single key, 100% reliable press + release)
 hl.bind("F9", hl.dsp.exec_cmd("omadive ptt-start"))
 hl.bind("F9", hl.dsp.exec_cmd("omadive ptt-stop"), { release = true })
 
--- Option 2: Hold ALT + SPACE to speak (ergonomic Spotlight/Skydive-style; release Space first)
+-- Option 2: Hold ALT + SPACE to speak (Spotlight/Skydive feel; release Space first)
 hl.bind("ALT + SPACE", hl.dsp.exec_cmd("omadive ptt-start"))
 hl.bind("ALT + SPACE", hl.dsp.exec_cmd("omadive ptt-stop"), { release = true })
 
--- Optional: Toggle voice bar state & emergency stop
+-- Optional: Toggle armed state & emergency kill-switch
 hl.bind("SUPER + V", hl.dsp.exec_cmd("omadive toggle --autostart"))
 hl.bind("SUPER + Escape", hl.dsp.exec_cmd("omadive cancel"))
 ```
 
-*(If `~/.local/bin` is not in your Hyprland session `PATH`, use the full path `/home/<user>/.local/bin/omadive`.)*
-
-You can switch between Push-to-Talk (`ptt`, default) and continuous listening (`vad`) live at any time:
+Reload Hyprland and start talking:
 
 ```bash
-omadive mode ptt   # Microphone only opens while holding the PTT key
-omadive mode vad   # Continuous listening with local VAD
+hyprctl reload
 ```
 
-### 5. Optional: Auto-Start the Daemon with systemd
-
-```bash
-mkdir -p ~/.config/systemd/user
-cp contrib/omadive.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now omadive.service
-```
+*(Tip: If `~/.local/bin` isn't in your Hyprland session `PATH`, use `/home/<your-user>/.local/bin/omadive` in the binds above.)*
 
 ---
 
-## Usage
+## 🔌 Built-in MCP Server
 
-> See [EXAMPLES.md](EXAMPLES.md) for a comprehensive list of voice commands you can use right away.
+Want **Claude Code, Gemini CLI, Antigravity, Cursor, or OpenCode** to organize your windows, launch dev environments across workspaces, or inspect your desktop?
 
-```bash
-# List all registered desktop tools
-omadive tools
-
-# List available PipeWire / PulseAudio microphone sources
-omadive audio-sources
-
-# Test a text command safely with --dry-run (no desktop mutations)
-omadive --dry-run run "Move Firefox to workspace 3 and make the terminal wider"
-omadive run "Open a terminal on workspace 2"
-
-# Capture one spoken command from PipeWire and execute it
-omadive listen-once
-
-# Run and control the background daemon
-omadive daemon
-omadive toggle --autostart
-omadive status --watch
-omadive cancel
-```
-
----
-
-## MCP Server Integration
-
-### stdio (Claude Code, Gemini CLI, Antigravity, Cursor, etc.)
+### stdio Transport
 
 ```json
 {
@@ -163,7 +184,7 @@ omadive cancel
 }
 ```
 
-Or directly from a local checkout using `uv`:
+Or directly from a local clone via `uv`:
 
 ```json
 {
@@ -176,17 +197,132 @@ Or directly from a local checkout using `uv`:
 }
 ```
 
-### Streamable HTTP
+### Streamable HTTP Transport
 
 ```bash
 omadive mcp --transport http --host 127.0.0.1 --port 8765
-# Endpoint: http://127.0.0.1:8765/mcp
+# MCP endpoint: http://127.0.0.1:8765/mcp
+```
+
+**Exposed MCP Resources:**
+- `omadive://state/desktop` — Live snapshot of active window, open windows, workspaces, and monitors
+- `omadive://state/windows` — All open Hyprland windows
+- `omadive://state/workspaces` — All workspaces and active workspace ID
+
+---
+
+## ⚙️ Configuration & CLI
+
+### Optional `~/.config/omadive/config.toml`
+
+```toml
+language = "en" # "en", "de", "auto", etc.
+
+[provider]
+provider = "gemini"
+model = "gemini-3.5-flash-lite"
+temperature = 0.1
+
+[audio]
+activation_mode = "ptt" # "ptt" (Push-to-Talk, default) | "vad" (always-on)
+ptt_min_ms = 350        # Discard accidental taps shorter than 350 ms
+ptt_require_speech = true
+backend = "pw-record"   # "pw-record" (PipeWire native) | "parec" (pipewire-pulse)
+
+[safety]
+mode = "standard"       # "standard" | "dry-run" | "permissive"
+allow_close_window = true
+notify_on_action = false
+```
+
+### Useful CLI Commands
+
+```bash
+# Inspect all 23 registered tools
+omadive tools
+
+# Dry-run any command safely without touching your desktop
+omadive --dry-run run "Move Firefox to workspace 3 and make the terminal wider"
+omadive run "Open a terminal on workspace 2"
+
+# Switch live between Push-to-Talk and continuous VAD listening
+omadive mode ptt
+omadive mode vad
+
+# Capture a single spoken command directly from PipeWire
+omadive listen-once
+
+# Inspect PipeWire / PulseAudio microphone sources
+omadive audio-sources
+
+# Watch live daemon JSON status stream
+omadive status --watch
+```
+
+### Optional: Auto-Start Daemon via `systemd`
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp contrib/omadive.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now omadive.service
 ```
 
 ---
 
-## Running Tests
+## 🤖 AI Provider Support
+
+| Provider | Audio Input | Status |
+|---|---|---|
+| **Google Gemini** (`google-genai`) | Native audio + tool calling (single roundtrip) | ✅ **Available now** |
+| **OpenAI** (GPT-4o / Realtime / Whisper) | Native Realtime or Whisper + Tools | 🔜 **Coming soon** |
+| **Anthropic Claude** | Modular STT + Claude Tool Use | 🔜 **Coming soon** |
+| **OpenRouter** | Modular STT + any OpenRouter model | 🔜 **Coming soon** |
+| **100% Local Offline** (`Ollama` / `vLLM` + `faster-whisper` / `whisper.cpp`) | Fully local, zero cloud traffic | 🔜 **Coming soon** |
+
+---
+
+## 🗺️ Roadmap
+
+### Phase 1 — Voice Window Manager & MCP Server *(✅ Shipped)*
+- [x] 23 deterministic Hyprland (Lua API 0.55+), Wayland keyboard/clipboard, PipeWire audio & media tools
+- [x] Native Omarchy Quickshell top-bar widget (`webmatze.omadive`) with live state & tooltip
+- [x] Privacy-first Push-to-Talk (`ptt-start` / `ptt-stop`) + optional continuous VAD mode
+- [x] Single-instance browser workspace targeting (foreground & silent background launch)
+- [x] Google Gemini native audio-to-tool-calling provider
+- [x] Full MCP server (`stdio` + Streamable HTTP) exposing all tools & desktop state resources
+
+### Phase 2 — Computer Use: Screen Vision & Mouse Control *(🔜 Coming Soon)*
+- [ ] On-demand screen vision (`grim` + PipeWire / Hyprland screencopy) — only captures when in-app interaction is needed
+- [ ] Native Wayland mouse control (click, double-click, right-click, drag, scroll via `zwlr_virtual_pointer_v1` / `ydotool`)
+- [ ] Live on-screen HUD overlay (live transcript, action preview, visual click pointer like Skydive)
+- [ ] Interactive voice/keyboard confirmation prompts for destructive actions
+- [ ] Multi-provider adapters: **OpenAI, Anthropic, OpenRouter**
+
+### Phase 3 — Real-Time Streaming & 100% Local Offline Mode *(🗺️ Planned)*
+- [ ] **100% Local Offline Stack:** Ollama / vLLM + `faster-whisper` / `whisper.cpp` (zero cloud dependency)
+- [ ] **Local Neural VAD & Wake Word:** Silero VAD + optional local wake word (*"Hey Omadive"* via `openWakeWord`)
+- [ ] **Real-Time Bidirectional Voice:** Gemini Live API & OpenAI Realtime API with instant barge-in interruption
+- [ ] **AUR / Omarchy Plugin Registry Packaging:** One-command install via `omarchy plugin add`
+
+---
+
+## 🧪 Development & Contributing
+
+PRs, ideas, and bug reports are very welcome — especially new provider adapters (`src/omadive/providers/`) and Phase 2 vision/pointer tools!
 
 ```bash
-uv run pytest
+uv sync --extra dev
+uv run pytest -v
+omarchy plugin validate ./plugin/omadive
 ```
+
+---
+
+<div align="center">
+
+**If Omadive makes your Omarchy setup feel like the future, consider giving it a ⭐ on GitHub!**
+
+*MIT License · Built for the Omarchy & Hyprland community*
+
+</div>
