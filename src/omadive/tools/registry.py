@@ -41,6 +41,9 @@ class ToolResult:
     result: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
     dry_run: bool = False
+    # Optional transient media payload (e.g. screenshot bytes) passed to multimodal LLMs / MCP
+    image_bytes: bytes | None = None
+    image_mime_type: str = "image/jpeg"
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -174,6 +177,22 @@ class ToolRegistry:
 
         try:
             data = await spec.handler(**args)
-            return ToolResult(ok=True, tool=name, result=data)
+            image_bytes: bytes | None = None
+            image_mime = "image/jpeg"
+            if isinstance(data, dict) and "_image_bytes" in data:
+                data = dict(data)
+                raw_img = data.pop("_image_bytes", None)
+                raw_mime = data.pop("_image_mime_type", None)
+                if isinstance(raw_img, (bytes, bytearray)):
+                    image_bytes = bytes(raw_img)
+                if isinstance(raw_mime, str) and raw_mime:
+                    image_mime = raw_mime
+            return ToolResult(
+                ok=True,
+                tool=name,
+                result=data,
+                image_bytes=image_bytes,
+                image_mime_type=image_mime,
+            )
         except Exception as exc:
             return ToolResult(ok=False, tool=name, error=str(exc))

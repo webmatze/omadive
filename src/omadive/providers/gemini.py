@@ -41,6 +41,13 @@ def messages_to_gemini_contents(messages: list[Message]) -> list[types.Content]:
                         mime_type=msg.audio_mime_type,
                     )
                 )
+            if msg.image_bytes:
+                parts.append(
+                    types.Part.from_bytes(
+                        data=msg.image_bytes,
+                        mime_type=msg.image_mime_type,
+                    )
+                )
             if msg.text:
                 parts.append(types.Part.from_text(text=msg.text))
             contents.append(types.Content(role="user", parts=parts))
@@ -51,6 +58,7 @@ def messages_to_gemini_contents(messages: list[Message]) -> list[types.Content]:
                 parts.append(types.Part.from_function_call(name=tc.name, args=tc.arguments))
             contents.append(types.Content(role="model", parts=parts))
         elif msg.role == "tool":
+            attached_images: list[tuple[bytes, str]] = []
             for tr in msg.tool_responses:
                 parts.append(
                     types.Part.from_function_response(
@@ -58,6 +66,10 @@ def messages_to_gemini_contents(messages: list[Message]) -> list[types.Content]:
                         response=tr.payload,
                     )
                 )
+                if tr.image_bytes:
+                    attached_images.append((tr.image_bytes, tr.image_mime_type))
+            for raw_img, mime in attached_images:
+                parts.append(types.Part.from_bytes(data=raw_img, mime_type=mime))
             contents.append(types.Content(role="user", parts=parts))
     return contents
 

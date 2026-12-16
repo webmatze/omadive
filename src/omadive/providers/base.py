@@ -26,6 +26,8 @@ class ToolResponse:
     call_id: str
     name: str
     payload: dict[str, Any]
+    image_bytes: bytes | None = None
+    image_mime_type: str = "image/jpeg"
 
 
 @dataclass(slots=True)
@@ -36,6 +38,8 @@ class Message:
     text: str | None = None
     audio_bytes: bytes | None = None
     audio_mime_type: str = "audio/wav"
+    image_bytes: bytes | None = None
+    image_mime_type: str = "image/jpeg"
     tool_calls: list[ToolCall] = field(default_factory=list)
     tool_responses: list[ToolResponse] = field(default_factory=list)
     # Optional opaque provider payload (e.g. Gemini candidate Content with thought signatures)

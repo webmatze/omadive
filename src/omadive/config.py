@@ -118,6 +118,7 @@ class SafetyConfig(BaseModel):
     mode: Literal["standard", "permissive", "dry-run"] = "standard"
     allow_close_window: bool = True
     confirm_destructive: bool = True
+    confirm_pointer: bool = False
     confirm_tools: list[str] = Field(default_factory=list)
     confirm_timeout_seconds: float = 30.0
     max_steps: int = 15
@@ -245,6 +246,8 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.safety.mode = env_safety.strip().lower()  # type: ignore[assignment]
     if env_confirm := os.environ.get("OMADIVE_CONFIRM_DESTRUCTIVE"):
         cfg.safety.confirm_destructive = _parse_bool_env(env_confirm)
+    if env_confirm_ptr := os.environ.get("OMADIVE_CONFIRM_POINTER"):
+        cfg.safety.confirm_pointer = _parse_bool_env(env_confirm_ptr)
     if env_osd := os.environ.get("OMADIVE_OSD_FEEDBACK"):
         cfg.safety.osd_feedback = _parse_bool_env(env_osd)
     if env_audit := os.environ.get("OMADIVE_AUDIT_LOG"):

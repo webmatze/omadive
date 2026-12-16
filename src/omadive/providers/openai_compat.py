@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from collections.abc import Awaitable, Callable
@@ -30,11 +31,24 @@ def tool_specs_to_openai_tools(specs: list[ToolSpec]) -> list[dict[str, Any]]:
 
 
 def messages_to_openai_messages(system_prompt: str, messages: list[Message]) -> list[dict[str, Any]]:
-    """Convert provider-neutral Messages to OpenAI Chat Completions message list."""
+    """Convert provider-neutral Messages to OpenAI Chat Completions message list (with vision images)."""
     out: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     for msg in messages:
         if msg.role == "user":
-            out.append({"role": "user", "content": msg.text or ""})
+            if msg.image_bytes:
+                b64 = base64.b64encode(msg.image_bytes).decode("ascii")
+                parts: list[dict[str, Any]] = []
+                if msg.text:
+                    parts.append({"type": "text", "text": msg.text})
+                parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{msg.image_mime_type};base64,{b64}"},
+                    }
+                )
+                out.append({"role": "user", "content": parts})
+            else:
+                out.append({"role": "user", "content": msg.text or ""})
         elif msg.role == "assistant":
             entry: dict[str, Any] = {"role": "assistant"}
             if msg.text:
@@ -55,6 +69,7 @@ def messages_to_openai_messages(system_prompt: str, messages: list[Message]) -> 
                 ]
             out.append(entry)
         elif msg.role == "tool":
+            attached_images: list[tuple[str, bytes, str]] = []
             for tr in msg.tool_responses:
                 out.append(
                     {
@@ -64,6 +79,18 @@ def messages_to_openai_messages(system_prompt: str, messages: list[Message]) -> 
                         "content": json.dumps(tr.payload, ensure_ascii=False),
                     }
                 )
+                if tr.image_bytes:
+                    attached_images.append((tr.name, tr.image_bytes, tr.image_mime_type))
+            if attached_images:
+                img_parts: list[dict[str, Any]] = [
+                    {"type": "text", "text": "Attached screenshot(s) returned by the tool call above:"}
+                ]
+                for _tname, raw_img, mime in attached_images:
+                    b64 = base64.b64encode(raw_img).decode("ascii")
+                    img_parts.append(
+                        {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+                    )
+                out.append({"role": "user", "content": img_parts})
     return out
 
 

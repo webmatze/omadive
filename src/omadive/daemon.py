@@ -23,6 +23,7 @@ from omadive.audio.capture import (
 from omadive.config import DEFAULT_PROVIDER_MODELS, AudioConfig, OmadiveConfig
 from omadive.providers.factory import create_llm_provider, create_stt_provider
 from omadive.tools import ToolRegistry, create_default_registry
+from omadive.tools.pointer import OverlayTarget, set_overlay_callback, set_preview_only_mode
 
 AudioStreamFactory = Callable[[AudioConfig], AsyncIterator[AudioEvent]]
 PTTRecorderFactory = Callable[[AudioConfig], Any]
@@ -69,6 +70,8 @@ class OmadiveDaemon:
         self._ptt_forced: bool = False
         self._pending_confirmation: dict[str, Any] | None = None
         self._confirm_future: asyncio.Future[bool] | None = None
+        self._overlay_target: dict[str, Any] | None = None
+        self._overlay_clear_task: asyncio.Task[None] | None = None
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._server: asyncio.AbstractServer | None = None
         self._stop_event = asyncio.Event()
@@ -89,6 +92,7 @@ class OmadiveDaemon:
             "stt_provider": self.config.provider.stt_provider,
             "safety_mode": self.config.safety.mode,
             "pending_confirmation": self._pending_confirmation,
+            "overlay_target": self._overlay_target,
             "last_reply": self.last_reply,
             "last_action": self.last_action,
             "last_error": self.last_error,
@@ -175,6 +179,29 @@ class OmadiveDaemon:
             event.state,
             detail=event.detail,
             last_action=event.tool if event.tool else None,
+        )
+
+    async def _on_overlay_target(self, target: OverlayTarget) -> None:
+        """Broadcast a click-through visual target overlay to BarWidget.qml and auto-clear it."""
+        if self._overlay_clear_task and not self._overlay_clear_task.done():
+            self._overlay_clear_task.cancel()
+        payload = target.to_dict()
+        payload["expires_at"] = round(time.time() + (target.duration_ms / 1000.0), 3)
+        self._overlay_target = payload
+        self._broadcast(self.snapshot())
+
+        async def _clear_after(delay_s: float, expected: dict[str, Any]) -> None:
+            try:
+                await asyncio.sleep(delay_s)
+                if self._overlay_target is expected:
+                    self._overlay_target = None
+                    self._broadcast(self.snapshot())
+            except asyncio.CancelledError:
+                pass
+
+        self._overlay_clear_task = asyncio.create_task(
+            _clear_after(max(0.3, target.duration_ms / 1000.0), payload),
+            name="omadive-overlay-clear",
         )
 
     async def _request_confirmation(self, req: ConfirmationRequest) -> bool:
@@ -522,7 +549,13 @@ class OmadiveDaemon:
             )
             self._notify_osd(f"Error: {result.error}", icon="dialog-error")
 
-    async def run_text_command(self, text: str, *, dry_run: bool | None = None) -> dict[str, Any]:
+    async def run_text_command(
+        self,
+        text: str,
+        *,
+        dry_run: bool | None = None,
+        preview_only: bool = False,
+    ) -> dict[str, Any]:
         if self._pending_confirmation is not None or (
             self._active_run_task is not None and not self._active_run_task.done()
         ):
@@ -539,6 +572,8 @@ class OmadiveDaemon:
             return {"ok": False, "error": str(exc), "status": self.snapshot()}
 
         prev_state, prev_detail = self._idle_active_state() if self.active else ("off", "Ready")
+        if preview_only:
+            set_preview_only_mode(True)
         task = asyncio.create_task(agent.run_text(text, dry_run=dry_run))
         self._active_run_task = task
         try:
@@ -547,6 +582,8 @@ class OmadiveDaemon:
             self._set_state(prev_state, detail="Cancelled")
             return {"ok": False, "error": "Cancelled", "status": self.snapshot()}
         finally:
+            if preview_only:
+                set_preview_only_mode(False)
             if self._active_run_task is task:
                 self._active_run_task = None
 
@@ -700,9 +737,11 @@ class OmadiveDaemon:
             elif cmd == "text":
                 text = str(req.get("text", ""))
                 req_dry_run = bool(req.get("dry_run")) if req.get("dry_run") is not None else False
+                req_preview = bool(req.get("preview_only", False))
                 res = await self.run_text_command(
                     text,
                     dry_run=True if req_dry_run else None,
+                    preview_only=req_preview,
                 )
                 await self._write_json(writer, res)
             elif cmd == "subscribe":
@@ -737,11 +776,18 @@ class OmadiveDaemon:
         sock.parent.mkdir(parents=True, exist_ok=True)
         if sock.exists():
             sock.unlink()
+        set_overlay_callback(self._on_overlay_target)
         self._server = await asyncio.start_unix_server(self._handle_client, path=str(sock))
         os.chmod(sock, 0o600)
 
     async def close(self) -> None:
         self._stop_event.set()
+        set_overlay_callback(None)
+        if self._overlay_clear_task and not self._overlay_clear_task.done():
+            self._overlay_clear_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._overlay_clear_task
+        self._overlay_target = None
         await self.stop_listening()
         if self._server is not None:
             self._server.close()

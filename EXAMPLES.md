@@ -112,7 +112,24 @@ Omadive understands natural phrasing in **English, German, and other languages**
 
 ---
 
-## 8. Querying Desktop State
+## 8. Screen Vision, UI Elements & Wayland Mouse Control
+
+| Voice Command | Action |
+|---|---|
+| *"What buttons are in this window?"* | Queries the Linux AT-SPI accessibility tree without taking a screenshot (`get_ui_elements`) |
+| *"Look at this window and tell me what error is shown."* | Captures a privacy-scoped screenshot of only the active window (`capture_screen`) |
+| *"Click the Submit button."* | Locates the button via AT-SPI or window-scoped vision and clicks it via native Wayland `zwlr_virtual_pointer_v1` (`click_at`) |
+| *"Double-click the second file."* | Double-clicks at target coordinates (`click_at`, `clicks: 2`) |
+| *"Right-click on the link."* | Opens context menu (`click_at`, `button: "right"`) |
+| *"Scroll down on this page."* | Sends Wayland wheel scroll events (`scroll_at`, `vertical: 5`) |
+| *"Drag the slider to the right."* | Smoothly drags with automatic physical mouse takeover protection (`drag_mouse`) |
+| *"Show me where the Settings icon is."* | Highlights the target on the click-through Quickshell overlay without clicking (`show_target_overlay`) |
+
+*(Tip: Run `omadive --show run --daemon "Click the Search box"` to preview pointer targets visually on the overlay without clicking!)*
+
+---
+
+## 9. Querying Desktop State
 
 | Voice Command | Action |
 |---|---|
@@ -123,7 +140,7 @@ Omadive understands natural phrasing in **English, German, and other languages**
 
 ---
 
-## 9. Multi-Step Chained Commands
+## 10. Multi-Step Chained Commands
 
 Omadive can chain multiple tool calls from a single spoken sentence:
 

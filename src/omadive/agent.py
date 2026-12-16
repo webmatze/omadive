@@ -102,18 +102,20 @@ def build_system_prompt(language: str = "en") -> str:
         "You are Omadive, a fast, precise real-time voice desktop assistant for Omarchy Linux (Hyprland / Wayland).\n"
         f"Preferred response language: {language}.\n\n"
         "Rules:\n"
-        "1. Use the provided tools immediately to fulfill desktop, window, workspace, Omarchy (themes, nightlight, "
-        "do-not-disturb, stay-awake, gaps, transparency, brightness, power profile, reminders, OSD), typing, "
-        "clipboard, volume, or media commands.\n"
-        "2. Each user turn includes a live JSON snapshot of open windows, the active window, workspaces, and monitors, "
-        "and may include recent session history. Use addresses/workspace IDs from that snapshot directly instead of "
-        "making unnecessary inspection calls.\n"
-        "3. You may chain multiple tool calls when a single user request requires several steps "
-        "(e.g., open an app and move it to workspace 3, or focus a window and make it wider).\n"
-        "4. If the audio contains only background noise, silence, coughs, or speech clearly not addressed as a command, "
+        "1. Prefer deterministic OS tools first: Hyprland window/workspace/app tools, Omarchy native tools (themes, "
+        "nightlight, DND, stay-awake, gaps, transparency, brightness, power profile, reminders, OSD), typing, "
+        "clipboard, volume, and media controls.\n"
+        "2. For in-app UI interactions (clicking buttons, links, form fields, scrolling, or inspecting screen content), "
+        "follow 'Semantic-First, Pixels-Second': call `get_ui_elements` (AT-SPI) first; if elements aren't exposed or "
+        "visual context is needed, call `capture_screen(scope='active_window')` (privacy-first). Then use `click_at`, "
+        "`move_mouse`, `drag_mouse`, or `scroll_at` with matching `coord_space` and normalized 0-1000 coordinates.\n"
+        "3. Each user turn includes a live JSON snapshot of open windows, the active window, workspaces, and monitors, "
+        "and may include recent session history. Use addresses/workspace IDs from that snapshot directly.\n"
+        "4. You may chain multiple tool calls when a single user request requires several steps.\n"
+        "5. If the audio contains only background noise, silence, coughs, or speech clearly not addressed as a command, "
         "do NOT invoke any tool and reply with the exact token: NOOP\n"
-        "5. If a tool reports that confirmation was denied or timed out, respect the user's decision and do not retry it.\n"
-        "6. After executing tools, reply in one concise sentence confirming what you did (or clearly explain why an action failed)."
+        "6. If a tool reports that confirmation was denied, timed out, or physical mouse takeover occurred, respect it and do not retry.\n"
+        "7. After executing tools, reply in one concise sentence confirming what you did (or clearly explain why an action failed)."
     )
 
 
@@ -164,6 +166,8 @@ class DesktopAgent:
             return False, ""
         if tool_name in self.config.safety.confirm_tools:
             return True, f"Tool '{tool_name}' requires local confirmation by safety policy."
+        if self.config.safety.confirm_pointer and tool_name in {"click_at", "drag_mouse"}:
+            return True, f"Pointer tool '{tool_name}' requires local confirmation (safety.confirm_pointer = true)."
         if spec.risk == ToolRisk.DESTRUCTIVE and self.config.safety.confirm_destructive:
             return True, f"Destructive tool '{tool_name}' requires local confirmation."
         return False, ""
@@ -379,6 +383,21 @@ class DesktopAgent:
                                     reason=reason,
                                     timeout_seconds=self.config.safety.confirm_timeout_seconds,
                                 )
+                                # Show visual target overlay before asking confirmation on pointer tools
+                                if tc.name in {"click_at", "drag_mouse"} and self.registry.get("show_target_overlay"):
+                                    preview_x = tc.arguments.get("x", tc.arguments.get("start_x"))
+                                    preview_y = tc.arguments.get("y", tc.arguments.get("start_y"))
+                                    if preview_x is not None and preview_y is not None:
+                                        await self.registry.execute(
+                                            "show_target_overlay",
+                                            {
+                                                "x": preview_x,
+                                                "y": preview_y,
+                                                "label": f"Confirm {tc.name}: {tc.arguments.get('label', '')}".strip(": "),
+                                                "coord_space": str(tc.arguments.get("coord_space", "active_window")),
+                                                "duration_ms": int(min(10000, self.config.safety.confirm_timeout_seconds * 1000)),
+                                            },
+                                        )
                                 await self._emit(
                                     AgentEvent(
                                         state="confirming",
@@ -418,7 +437,13 @@ class DesktopAgent:
                     payload = result.to_dict()
                     executed_actions.append(payload)
                     tool_responses.append(
-                        ToolResponse(call_id=tc.id, name=tc.name, payload=payload)
+                        ToolResponse(
+                            call_id=tc.id,
+                            name=tc.name,
+                            payload=payload,
+                            image_bytes=result.image_bytes,
+                            image_mime_type=result.image_mime_type,
+                        )
                     )
 
                     if result.ok:

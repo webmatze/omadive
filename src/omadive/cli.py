@@ -23,6 +23,7 @@ from omadive.doctor import doctor_to_json, format_doctor_report, run_doctor
 from omadive.mcp_server import run_mcp_http, run_mcp_stdio
 from omadive.providers.factory import create_llm_provider, create_stt_provider
 from omadive.tools import create_default_registry
+from omadive.tools.pointer import set_preview_only_mode
 
 
 def _plugin_source_dir() -> Path:
@@ -144,11 +145,19 @@ async def _cmd_status(config: OmadiveConfig, *, watch: bool, as_json: bool) -> i
     return 0
 
 
-async def _cmd_run(config: OmadiveConfig, text: str, *, via_daemon: bool) -> int:
+async def _cmd_run(
+    config: OmadiveConfig,
+    text: str,
+    *,
+    via_daemon: bool,
+    preview_only: bool = False,
+) -> int:
     if via_daemon:
         payload_req: dict[str, Any] = {"cmd": "text", "text": text}
         if config.safety.mode == "dry-run":
             payload_req["dry_run"] = True
+        if preview_only:
+            payload_req["preview_only"] = True
         client_timeout = max(
             60.0,
             float(config.safety.confirm_timeout_seconds) + float(config.provider.timeout_seconds) * 2.0,
@@ -340,6 +349,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"omadive {__version__}")
     parser.add_argument("--config", type=Path, default=None, help="Path to config.toml")
     parser.add_argument("--dry-run", action="store_true", help="Plan actions without mutating the desktop")
+    parser.add_argument(
+        "--show",
+        action="store_true",
+        help="Visual preview mode: highlight pointer targets on the overlay without clicking or dragging",
+    )
 
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -455,6 +469,8 @@ def main(argv: list[str] | None = None) -> int:
     config = load_config(args.config)
     if args.dry_run:
         config.safety.mode = "dry-run"
+    if args.show:
+        set_preview_only_mode(True)
 
     if args.command == "tools":
         return _cmd_tools()
@@ -500,7 +516,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         return asyncio.run(_cmd_status(config, watch=args.watch, as_json=args.json))
     if args.command == "run":
-        return asyncio.run(_cmd_run(config, args.text, via_daemon=args.daemon))
+        return asyncio.run(_cmd_run(config, args.text, via_daemon=args.daemon, preview_only=args.show))
     if args.command == "listen-once":
         if args.silence_ms is not None:
             config.audio.silence_ms = args.silence_ms
