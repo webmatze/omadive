@@ -91,7 +91,28 @@ Omadive understands natural phrasing in **English, German, and other languages**
 
 ---
 
-## 7. Querying Desktop State
+## 7. Omarchy Native Controls (Themes, Toggles, Brightness, Reminders & Power)
+
+| Voice Command | Action |
+|---|---|
+| *"Which themes are installed?"* | Lists available Omarchy themes and the active theme (`list_themes`) |
+| *"Switch theme to Nord."* / *"Change theme to Rose Pine."* | Applies any installed Omarchy theme (`set_theme`) |
+| *"Toggle nightlight."* | Toggles screen color temperature (`toggle_nightlight`) |
+| *"Turn on Do Not Disturb."* | Silences notifications (`toggle_dnd`) |
+| *"Keep the computer awake."* | Enables stay-awake / caffeine mode (`toggle_stay_awake`) |
+| *"Enable zen mode."* / *"Toggle fullscreen desktop."* | Hides the top bar and removes window gaps (`toggle_fullscreen_desktop`) |
+| *"Hide the top bar."* | Toggles Omarchy bar visibility (`toggle_bar`) |
+| *"Toggle window gaps."* | Switches Hyprland gaps between zero and default (`toggle_window_gaps`) |
+| *"Make this window glassy."* | Sets window transparency mode (`toggle_window_transparency`) |
+| *"Switch workspace layout to scrolling."* | Changes Hyprland workspace layout (`cycle_workspace_layout`) |
+| *"Set brightness to 70 percent."* / *"Dim screen by 15 percent."* | Adjusts display brightness (`set_brightness`) |
+| *"Switch power profile to performance."* | Sets Omarchy power profile (`set_power_profile`) |
+| *"Remind me in 15 minutes to check the build."* | Creates an Omarchy desktop reminder (`manage_reminders`) |
+| *"Show my reminders."* / *"Clear all reminders."* | Lists or clears pending reminders (`manage_reminders`) |
+
+---
+
+## 8. Querying Desktop State
 
 | Voice Command | Action |
 |---|---|
@@ -102,7 +123,7 @@ Omadive understands natural phrasing in **English, German, and other languages**
 
 ---
 
-## 8. Multi-Step Chained Commands
+## 9. Multi-Step Chained Commands
 
 Omadive can chain multiple tool calls from a single spoken sentence:
 

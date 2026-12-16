@@ -18,12 +18,18 @@ Ui.BarWidget {
     property bool active: false
     property string daemonState: "stopped"
     property string daemonMode: "ptt"
+    property string providerLabel: ""
     property string detailText: "Omadive (click to start)"
     property string lastReply: ""
     property string lastAction: ""
     property string lastError: ""
+    property string pendingTool: ""
+    property string pendingReason: ""
+
+    readonly property bool isConfirming: daemonState === "confirming"
 
     readonly property string iconGlyph: {
+        if (daemonState === "confirming") return "󰀦";
         if (daemonState === "error") return "󰍭";
         if (daemonState === "thinking" || daemonState === "executing") return "󰔟";
         if (daemonState === "recording" || daemonState === "speech" || daemonState === "listening" || daemonState === "armed") return "󰍬";
@@ -31,6 +37,7 @@ Ui.BarWidget {
     }
 
     readonly property color stateColor: {
+        if (daemonState === "confirming") return "#fab387";
         if (daemonState === "error") return "#f38ba8";
         if (daemonState === "recording" || daemonState === "speech") return "#a6e3a1";
         if (daemonState === "thinking" || daemonState === "executing") return "#f9e2af";
@@ -40,7 +47,16 @@ Ui.BarWidget {
     readonly property string tooltipBody: {
         var modeTag = daemonMode ? (" [" + daemonMode.toUpperCase() + "]") : "";
         var lines = ["Omadive Voice Control" + modeTag + " — " + daemonState];
-        if (detailText) lines.push(detailText);
+        if (providerLabel) lines.push("Provider: " + providerLabel);
+        if (isConfirming && pendingTool) {
+            lines.push("Pending confirmation: " + pendingTool);
+            if (pendingReason) lines.push(pendingReason);
+            lines.push("Left click: APPROVE | Right click: REJECT");
+            return lines.join("\n");
+        }
+        if (detailText && detailText !== lastError && detailText !== ("Error: " + lastError)) {
+            lines.push(detailText);
+        }
         if (lastAction) lines.push("Last action: " + lastAction);
         if (lastReply) lines.push("Reply: " + lastReply);
         if (lastError) lines.push("Error: " + lastError);
@@ -56,10 +72,21 @@ Ui.BarWidget {
             if (payload.active !== undefined) root.active = Boolean(payload.active);
             if (payload.state !== undefined) root.daemonState = String(payload.state);
             if (payload.mode !== undefined) root.daemonMode = String(payload.mode);
+            if (payload.provider !== undefined) {
+                var modelPart = payload.model ? ("/" + String(payload.model)) : "";
+                root.providerLabel = String(payload.provider) + modelPart;
+            }
             if (payload.detail !== undefined) root.detailText = String(payload.detail);
             if (payload.last_reply !== undefined) root.lastReply = String(payload.last_reply);
             if (payload.last_action !== undefined) root.lastAction = String(payload.last_action);
             if (payload.last_error !== undefined) root.lastError = String(payload.last_error);
+            if (payload.pending_confirmation && payload.pending_confirmation.tool) {
+                root.pendingTool = String(payload.pending_confirmation.tool);
+                root.pendingReason = payload.pending_confirmation.reason ? String(payload.pending_confirmation.reason) : "";
+            } else {
+                root.pendingTool = "";
+                root.pendingReason = "";
+            }
         } catch (err) {
             // Ignore malformed status lines
         }
@@ -110,6 +137,28 @@ Ui.BarWidget {
         }
     }
 
+    Process {
+        id: confirmProcess
+        running: false
+        command: [root.cliCommand, "confirm"]
+        stdout: SplitParser {
+            onRead: function(line) {
+                root.applyStatusJson(line);
+            }
+        }
+    }
+
+    Process {
+        id: rejectProcess
+        running: false
+        command: [root.cliCommand, "reject"]
+        stdout: SplitParser {
+            onRead: function(line) {
+                root.applyStatusJson(line);
+            }
+        }
+    }
+
     Component {
         id: activeGlyphComponent
         Text {
@@ -128,10 +177,18 @@ Ui.BarWidget {
         bar: root.bar
         opticalSize: Math.max(12, root.resolvedBarSize - (Commons.Style && Commons.Style.space ? Commons.Style.space(6) : 6))
         text: root.iconGlyph
-        iconComponent: (root.active || root.daemonState === "recording" || root.daemonState === "error") ? activeGlyphComponent : null
+        iconComponent: (root.active || root.isConfirming || root.daemonState === "recording" || root.daemonState === "error") ? activeGlyphComponent : null
         tooltipText: root.tooltipBody
 
         onPressed: function(buttonCode) {
+            if (root.isConfirming) {
+                if (buttonCode === Qt.RightButton) {
+                    if (!rejectProcess.running) rejectProcess.running = true;
+                } else {
+                    if (!confirmProcess.running) confirmProcess.running = true;
+                }
+                return;
+            }
             if (buttonCode === Qt.RightButton) {
                 if (!cancelProcess.running) cancelProcess.running = true;
             } else {

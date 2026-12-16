@@ -1,0 +1,288 @@
+"""System and environment diagnostics (`omadive doctor`) for Omarchy / Hyprland / Wayland."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from omadive.config import OmadiveConfig
+from omadive.providers.factory import discover_omarchy_model_endpoint
+from omadive.providers.stt import discover_whisper_model
+
+
+@dataclass(slots=True)
+class DiagnosticCheck:
+    """Single health check result emitted by `omadive doctor`."""
+
+    name: str
+    status: Literal["ok", "warn", "fail"]
+    detail: str
+    hint: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _run_quick(cmd: list[str], *, timeout: float = 3.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except FileNotFoundError:
+        return 127, "", f"Not found: {cmd[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"Timed out: {' '.join(cmd)}"
+
+
+def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
+    """Run non-destructive environment checks for Omadive on Omarchy / Hyprland."""
+    checks: list[DiagnosticCheck] = []
+
+    # 1. Hyprland session & IPC
+    hyprctl = shutil.which("hyprctl")
+    hypr_sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not hyprctl:
+        checks.append(
+            DiagnosticCheck(
+                name="hyprland",
+                status="fail",
+                detail="hyprctl not found on PATH",
+                hint="Omadive requires Hyprland (included in Omarchy Linux).",
+            )
+        )
+    elif not hypr_sig:
+        checks.append(
+            DiagnosticCheck(
+                name="hyprland",
+                status="warn",
+                detail=f"hyprctl found ({hyprctl}), but HYPRLAND_INSTANCE_SIGNATURE is not set in this shell",
+                hint="Run inside your active Hyprland desktop session.",
+            )
+        )
+    else:
+        rc, out, err = _run_quick([hyprctl, "-j", "activeworkspace"])
+        if rc == 0 and out:
+            checks.append(DiagnosticCheck(name="hyprland", status="ok", detail="Hyprland IPC responsive"))
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    name="hyprland",
+                    status="warn",
+                    detail=f"hyprctl IPC returned exit {rc}: {err or out}",
+                    hint="Verify Hyprland session socket access.",
+                )
+            )
+
+    # 2. PipeWire / Audio capture
+    backend_bin = config.audio.backend
+    cap_path = shutil.which(backend_bin)
+    if cap_path:
+        audio_detail = f"{backend_bin} available ({cap_path})"
+        if pactl := shutil.which("pactl"):
+            rc, out, _ = _run_quick([pactl, "list", "short", "sources"])
+            if rc == 0 and out:
+                src_count = len([ln for ln in out.splitlines() if ln.strip()])
+                audio_detail += f", {src_count} source(s) detected"
+        checks.append(DiagnosticCheck(name="audio_capture", status="ok", detail=audio_detail))
+    else:
+        checks.append(
+            DiagnosticCheck(
+                name="audio_capture",
+                status="fail",
+                detail=f"Configured audio backend '{backend_bin}' not found",
+                hint="Install pipewire/pipewire-pulse or switch audio.backend in config.toml.",
+            )
+        )
+
+    # 3. Local offline STT (whisper-cli + ggml model)
+    whisper_path = shutil.which(config.provider.whisper_bin)
+    whisper_model = discover_whisper_model(config.provider.whisper_model)
+    needs_local_stt = config.provider.stt_provider in {"whisper-cli", "whisper-local"} or (
+        config.provider.stt_provider == "auto" and config.provider.provider != "gemini"
+    )
+    if whisper_path and whisper_model:
+        checks.append(
+            DiagnosticCheck(
+                name="local_stt",
+                status="ok",
+                detail=f"{config.provider.whisper_bin} ready with model {whisper_model}",
+            )
+        )
+    elif whisper_path:
+        checks.append(
+            DiagnosticCheck(
+                name="local_stt",
+                status="fail" if needs_local_stt else "warn",
+                detail=f"{config.provider.whisper_bin} installed ({whisper_path}), but no ggml-*.bin model found",
+                hint=(
+                    "Download a whisper.cpp model to ~/.local/share/omadive/models/ggml-base.bin "
+                    "or set OMADIVE_WHISPER_MODEL."
+                ),
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticCheck(
+                name="local_stt",
+                status="fail" if needs_local_stt else "warn",
+                detail=f"'{config.provider.whisper_bin}' not found on PATH",
+                hint="Install whisper.cpp (preinstalled on Omarchy) or use Gemini native audio.",
+            )
+        )
+
+    # 4. Wayland & desktop helper binaries
+    helpers = ["wtype", "wl-copy", "wl-paste", "wpctl", "playerctl", "notify-send", "grim"]
+    present = [h for h in helpers if shutil.which(h)]
+    missing = [h for h in helpers if not shutil.which(h)]
+    if not missing:
+        checks.append(
+            DiagnosticCheck(
+                name="wayland_tools",
+                status="ok",
+                detail=f"All helpers present ({', '.join(present)})",
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticCheck(
+                name="wayland_tools",
+                status="warn",
+                detail=f"Missing optional helpers: {', '.join(missing)}",
+                hint="Install missing Wayland utilities for full keyboard/clipboard/media/vision support.",
+            )
+        )
+
+    # 5. Omarchy CLI, plugin, and local models
+    omarchy_bin = shutil.which("omarchy")
+    if omarchy_bin:
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        plugin_dir = (Path(xdg) if xdg else Path.home() / ".config") / "omarchy" / "plugins" / "webmatze.omadive"
+        plugin_state = "installed" if plugin_dir.exists() or plugin_dir.is_symlink() else "not linked"
+        detail = f"omarchy CLI ready, top-bar plugin {plugin_state}"
+        checks.append(
+            DiagnosticCheck(
+                name="omarchy_integration",
+                status="ok" if plugin_state == "installed" else "warn",
+                detail=detail,
+                hint="" if plugin_state == "installed" else "Run: omadive install-plugin --enable",
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticCheck(
+                name="omarchy_integration",
+                status="warn",
+                detail="omarchy CLI not found on PATH",
+                hint="Omarchy-specific tools (themes, toggles, OSD) require Omarchy Linux.",
+            )
+        )
+
+    # 6. Active AI provider readiness
+    prov = config.provider.provider.lower()
+    if prov in {"gemini", "openai", "anthropic", "openrouter"}:
+        key = config.resolve_api_key()
+        if key:
+            checks.append(
+                DiagnosticCheck(
+                    name="ai_provider",
+                    status="ok",
+                    detail=f"{prov} ({config.provider.model}) configured with API key",
+                )
+            )
+        else:
+            env_hint = {
+                "gemini": "GEMINI_API_KEY",
+                "openai": "OPENAI_API_KEY",
+                "anthropic": "ANTHROPIC_API_KEY",
+                "openrouter": "OPENROUTER_API_KEY",
+            }[prov]
+            checks.append(
+                DiagnosticCheck(
+                    name="ai_provider",
+                    status="fail",
+                    detail=f"{prov} selected, but {env_hint} is not set",
+                    hint=f"Set {env_hint} in ~/.config/omadive/.env or switch to a local provider (ollama / omarchy).",
+                )
+            )
+    elif prov == "ollama":
+        ollama_bin = shutil.which("ollama")
+        base_url = config.provider.base_url or "http://127.0.0.1:11434/v1"
+        checks.append(
+            DiagnosticCheck(
+                name="ai_provider",
+                status="ok" if ollama_bin else "warn",
+                detail=f"ollama ({config.provider.model}) -> {base_url}",
+                hint="" if ollama_bin else "Ensure your Ollama or OpenAI-compatible server is running.",
+            )
+        )
+    elif prov == "omarchy":
+        discovered = discover_omarchy_model_endpoint(config.provider.model)
+        if discovered:
+            checks.append(
+                DiagnosticCheck(
+                    name="ai_provider",
+                    status="ok",
+                    detail=f"omarchy models active: {discovered[1]} @ {discovered[0]}",
+                )
+            )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    name="ai_provider",
+                    status="warn",
+                    detail="No running model detected via `omarchy models status --json`",
+                    hint="Start a local model with: omarchy models use best text",
+                )
+            )
+
+    # 7. Daemon socket
+    if config.socket_path.exists():
+        checks.append(
+            DiagnosticCheck(
+                name="daemon",
+                status="ok",
+                detail=f"Daemon socket present at {config.socket_path}",
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticCheck(
+                name="daemon",
+                status="warn",
+                detail=f"Daemon not running ({config.socket_path} absent)",
+                hint="Click the Omadive top-bar icon or run: omadive daemon",
+            )
+        )
+
+    return checks
+
+
+def format_doctor_report(checks: list[DiagnosticCheck]) -> str:
+    """Render a clean human-readable diagnostics report."""
+    icons = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]"}
+    lines = ["Omadive Doctor — Environment & Readiness Check", ""]
+    for c in checks:
+        lines.append(f"{icons[c.status]} {c.name:20s} {c.detail}")
+        if c.hint:
+            lines.append(f"       {'':20s} -> {c.hint}")
+    ok_n = sum(1 for c in checks if c.status == "ok")
+    warn_n = sum(1 for c in checks if c.status == "warn")
+    fail_n = sum(1 for c in checks if c.status == "fail")
+    lines.append("")
+    lines.append(f"Summary: {ok_n} ok, {warn_n} warning(s), {fail_n} failure(s)")
+    return "\n".join(lines)
+
+
+def doctor_to_json(checks: list[DiagnosticCheck]) -> str:
+    return json.dumps(
+        {
+            "ok": all(c.status != "fail" for c in checks),
+            "checks": [c.to_dict() for c in checks],
+        },
+        ensure_ascii=False,
+        indent=2,
+    )

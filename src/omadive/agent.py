@@ -1,15 +1,20 @@
-"""Core desktop voice/text agent loop connecting providers to the canonical ToolRegistry."""
+"""Core desktop voice/text agent loop with session memory, safety confirmation gates, and audit logging."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
+import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from omadive.audit import AuditLogger
 from omadive.config import OmadiveConfig
 from omadive.providers.base import LLMProvider, Message, STTProvider, ToolResponse
-from omadive.tools.registry import ToolRegistry, ToolResult
+from omadive.tools.registry import ToolRegistry, ToolResult, ToolRisk
 
 
 @dataclass(slots=True)
@@ -23,6 +28,18 @@ class AgentEvent:
 
 
 @dataclass(slots=True)
+class ConfirmationRequest:
+    """Hardware-gated local approval request for destructive or guarded tool calls."""
+
+    id: str
+    tool: str
+    arguments: dict[str, Any]
+    risk: str
+    reason: str
+    timeout_seconds: float
+
+
+@dataclass(slots=True)
 class AgentRunResult:
     """Final outcome of a single voice or text command."""
 
@@ -31,9 +48,53 @@ class AgentRunResult:
     actions: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
     noop: bool = False
+    transcript: str | None = None
+
+
+@dataclass(slots=True)
+class MemoryTurn:
+    """Compact summary of a completed turn for short-term cross-app session memory."""
+
+    command: str
+    actions: list[str]
+    reply: str
+    ok: bool
+    timestamp: float = field(default_factory=time.time)
+
+
+class SessionMemory:
+    """Bounded ring buffer storing recent command history for follow-up voice references."""
+
+    def __init__(self, max_turns: int = 6) -> None:
+        self.max_turns = max(0, int(max_turns))
+        self._turns: deque[MemoryTurn] = deque(maxlen=max(1, self.max_turns)) if self.max_turns > 0 else deque(maxlen=1)
+
+    def add(self, turn: MemoryTurn) -> None:
+        if self.max_turns <= 0:
+            return
+        self._turns.append(turn)
+
+    def clear(self) -> None:
+        self._turns.clear()
+
+    def recent(self) -> list[MemoryTurn]:
+        if self.max_turns <= 0:
+            return []
+        return list(self._turns)
+
+    def format_context(self) -> str:
+        turns = self.recent()
+        if not turns:
+            return ""
+        lines = ["Recent session history (oldest to newest):"]
+        for idx, t in enumerate(turns, start=1):
+            acts = ", ".join(t.actions) if t.actions else "none"
+            lines.append(f"{idx}. Command: {t.command} | Tools: {acts} | Reply: {t.reply}")
+        return "\n".join(lines)
 
 
 EventCallback = Callable[[AgentEvent], Awaitable[None]]
+ConfirmCallback = Callable[[ConfirmationRequest], Awaitable[bool]]
 
 
 def build_system_prompt(language: str = "en") -> str:
@@ -41,19 +102,23 @@ def build_system_prompt(language: str = "en") -> str:
         "You are Omadive, a fast, precise real-time voice desktop assistant for Omarchy Linux (Hyprland / Wayland).\n"
         f"Preferred response language: {language}.\n\n"
         "Rules:\n"
-        "1. Use the provided tools immediately to fulfill desktop, window, workspace, typing, clipboard, volume, or media commands.\n"
-        "2. Each user turn includes a live JSON snapshot of open windows, the active window, workspaces, and monitors. "
-        "Use addresses/workspace IDs from that snapshot directly instead of making unnecessary inspection calls.\n"
+        "1. Use the provided tools immediately to fulfill desktop, window, workspace, Omarchy (themes, nightlight, "
+        "do-not-disturb, stay-awake, gaps, transparency, brightness, power profile, reminders, OSD), typing, "
+        "clipboard, volume, or media commands.\n"
+        "2. Each user turn includes a live JSON snapshot of open windows, the active window, workspaces, and monitors, "
+        "and may include recent session history. Use addresses/workspace IDs from that snapshot directly instead of "
+        "making unnecessary inspection calls.\n"
         "3. You may chain multiple tool calls when a single user request requires several steps "
         "(e.g., open an app and move it to workspace 3, or focus a window and make it wider).\n"
         "4. If the audio contains only background noise, silence, coughs, or speech clearly not addressed as a command, "
         "do NOT invoke any tool and reply with the exact token: NOOP\n"
-        "5. After executing tools, reply in one concise sentence confirming what you did (or clearly explain why an action failed)."
+        "5. If a tool reports that confirmation was denied or timed out, respect the user's decision and do not retry it.\n"
+        "6. After executing tools, reply in one concise sentence confirming what you did (or clearly explain why an action failed)."
     )
 
 
 class DesktopAgent:
-    """Orchestrates live desktop state capture, AI planning, and safe tool execution."""
+    """Orchestrates live desktop state capture, session memory, AI planning, and guarded tool execution."""
 
     def __init__(
         self,
@@ -63,12 +128,23 @@ class DesktopAgent:
         llm_provider: LLMProvider,
         stt_provider: STTProvider | None = None,
         on_event: EventCallback | None = None,
+        on_confirm: ConfirmCallback | None = None,
+        memory: SessionMemory | None = None,
+        audit_logger: AuditLogger | None = None,
     ) -> None:
         self.config = config
         self.registry = registry
         self.llm = llm_provider
         self.stt = stt_provider
         self.on_event = on_event
+        self.on_confirm = on_confirm
+        self.memory = memory or SessionMemory(
+            max_turns=config.memory.max_turns if config.memory.enabled else 0
+        )
+        self.audit = audit_logger or AuditLogger(
+            config.safety.audit_log_path,
+            enabled=config.safety.audit_log,
+        )
 
     async def _emit(self, event: AgentEvent) -> None:
         if self.on_event is not None:
@@ -80,18 +156,45 @@ class DesktopAgent:
             return json.dumps(res.result, ensure_ascii=False)
         return json.dumps({"note": "Hyprland state unavailable", "error": res.error})
 
-    async def run_text(self, command_text: str) -> AgentRunResult:
+    def _needs_confirmation(self, tool_name: str, *, dry_run: bool) -> tuple[bool, str]:
+        if dry_run or self.config.safety.mode == "permissive":
+            return False, ""
+        spec = self.registry.get(tool_name)
+        if spec is None:
+            return False, ""
+        if tool_name in self.config.safety.confirm_tools:
+            return True, f"Tool '{tool_name}' requires local confirmation by safety policy."
+        if spec.risk == ToolRisk.DESTRUCTIVE and self.config.safety.confirm_destructive:
+            return True, f"Destructive tool '{tool_name}' requires local confirmation."
+        return False, ""
+
+    async def run_text(
+        self,
+        command_text: str,
+        *,
+        source: str = "text",
+        dry_run: bool | None = None,
+    ) -> AgentRunResult:
         """Execute a natural-language desktop command given as text."""
         text = command_text.strip()
         if not text:
             return AgentRunResult(ok=True, reply="", noop=True)
 
         snapshot = await self._fetch_desktop_snapshot()
-        prompt = (
-            f"Current Hyprland desktop state (JSON):\n{snapshot}\n\n"
-            f"User command:\n{text}"
+        memory_ctx = self.memory.format_context()
+        sections = [f"Current Hyprland desktop state (JSON):\n{snapshot}"]
+        if memory_ctx:
+            sections.append(memory_ctx)
+        sections.append(f"User command:\n{text}")
+        prompt = "\n\n".join(sections)
+
+        return await self._run_loop(
+            [Message(role="user", text=prompt)],
+            command_summary=text,
+            source=source,
+            transcript=text if source == "voice" else None,
+            dry_run_override=dry_run,
         )
-        return await self._run_loop([Message(role="user", text=prompt)])
 
     async def run_audio(self, wav_bytes: bytes, *, mime_type: str = "audio/wav") -> AgentRunResult:
         """Execute a spoken desktop command from WAV audio bytes."""
@@ -107,36 +210,83 @@ class DesktopAgent:
                         "and no STT provider is configured."
                     ),
                 )
-            await self._emit(AgentEvent(state="thinking", detail="Transcribing speech..."))
-            transcript = await self.stt.transcribe(
-                wav_bytes,
-                mime_type=mime_type,
-                language=self.config.language,
-            )
+            await self._emit(AgentEvent(state="thinking", detail=f"Transcribing speech ({self.stt.name})..."))
+            try:
+                transcript = await self.stt.transcribe(
+                    wav_bytes,
+                    mime_type=mime_type,
+                    language=self.config.language,
+                )
+            except Exception as exc:
+                await self._emit(AgentEvent(state="error", detail=str(exc), ok=False))
+                return AgentRunResult(ok=False, error=str(exc))
+
             if not transcript.strip():
-                return AgentRunResult(ok=True, reply="", noop=True)
-            return await self.run_text(transcript)
+                return AgentRunResult(ok=True, reply="", noop=True, transcript="")
+            return await self.run_text(transcript, source="voice")
 
         snapshot = await self._fetch_desktop_snapshot()
-        prompt = (
-            f"Current Hyprland desktop state (JSON):\n{snapshot}\n\n"
+        memory_ctx = self.memory.format_context()
+        sections = [f"Current Hyprland desktop state (JSON):\n{snapshot}"]
+        if memory_ctx:
+            sections.append(memory_ctx)
+        sections.append(
             "Listen carefully to the attached audio clip. If it contains a desktop/system command, "
             "execute the appropriate tool(s). If it is silence, noise, or not a command, reply with NOOP."
         )
         user_msg = Message(
             role="user",
-            text=prompt,
+            text="\n\n".join(sections),
             audio_bytes=wav_bytes,
             audio_mime_type=mime_type,
         )
-        return await self._run_loop([user_msg])
+        return await self._run_loop([user_msg], command_summary="<native-audio>", source="voice")
 
-    async def _run_loop(self, messages: list[Message]) -> AgentRunResult:
+    async def _run_loop(
+        self,
+        messages: list[Message],
+        *,
+        command_summary: str,
+        source: str,
+        transcript: str | None = None,
+        dry_run_override: bool | None = None,
+    ) -> AgentRunResult:
+        started = time.monotonic()
         system_prompt = build_system_prompt(self.config.language)
         tools = self.registry.list_specs()
         executed_actions: list[dict[str, Any]] = []
-        dry_run = self.config.safety.mode == "dry-run"
+        dry_run = (self.config.safety.mode == "dry-run") if dry_run_override is None else bool(dry_run_override)
         allow_destructive = self.config.safety.allow_close_window or self.config.safety.mode == "permissive"
+        max_steps = max(1, int(self.config.safety.max_steps))
+        max_consecutive_errors = max(1, int(self.config.safety.max_consecutive_errors))
+
+        total_steps = 0
+        consecutive_errors = 0
+
+        def _finalize(res: AgentRunResult) -> AgentRunResult:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            if not res.noop:
+                self.memory.add(
+                    MemoryTurn(
+                        command=command_summary,
+                        actions=[str(a.get("tool", "")) for a in res.actions if a.get("tool")],
+                        reply=res.reply or (res.error or ""),
+                        ok=res.ok,
+                    )
+                )
+            self.audit.record(
+                source=source,
+                provider=self.config.provider.provider,
+                model=self.config.provider.model,
+                command=command_summary,
+                actions=res.actions,
+                reply=res.reply,
+                ok=res.ok,
+                noop=res.noop,
+                error=res.error,
+                duration_ms=duration_ms,
+            )
+            return res
 
         for _ in range(self.config.provider.max_tool_rounds):
             await self._emit(AgentEvent(state="thinking", detail="Processing command..."))
@@ -146,9 +296,18 @@ class DesktopAgent:
                     messages=messages,
                     tools=tools,
                 )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 await self._emit(AgentEvent(state="error", detail=str(exc), ok=False))
-                return AgentRunResult(ok=False, actions=executed_actions, error=str(exc))
+                return _finalize(
+                    AgentRunResult(
+                        ok=False,
+                        actions=executed_actions,
+                        error=str(exc),
+                        transcript=transcript,
+                    )
+                )
 
             if not turn.tool_calls:
                 reply = turn.text.strip()
@@ -158,11 +317,14 @@ class DesktopAgent:
                         "send_notification",
                         {"title": "Omadive", "body": reply or f"Executed {len(executed_actions)} action(s)"},
                     )
-                return AgentRunResult(
-                    ok=True,
-                    reply="" if is_noop else reply,
-                    actions=executed_actions,
-                    noop=is_noop,
+                return _finalize(
+                    AgentRunResult(
+                        ok=True,
+                        reply="" if is_noop else reply,
+                        actions=executed_actions,
+                        noop=is_noop,
+                        transcript=transcript,
+                    )
                 )
 
             messages.append(
@@ -176,25 +338,107 @@ class DesktopAgent:
 
             tool_responses: list[ToolResponse] = []
             for tc in turn.tool_calls:
-                await self._emit(
-                    AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
-                )
-                result: ToolResult = await self.registry.execute(
-                    tc.name,
-                    tc.arguments,
-                    dry_run=dry_run,
-                    allow_destructive=allow_destructive,
-                )
+                if total_steps >= max_steps:
+                    err = f"Safety circuit breaker: exceeded max_steps ({max_steps})."
+                    await self._emit(AgentEvent(state="error", detail=err, ok=False))
+                    return _finalize(
+                        AgentRunResult(
+                            ok=False,
+                            actions=executed_actions,
+                            error=err,
+                            transcript=transcript,
+                        )
+                    )
+
+                needs_confirm, reason = self._needs_confirmation(tc.name, dry_run=dry_run)
+                if needs_confirm:
+                    if self.on_confirm is None:
+                        result = ToolResult(
+                            ok=False,
+                            tool=tc.name,
+                            error=(
+                                f"Tool '{tc.name}' requires local confirmation, but no confirmation handler is active. "
+                                "Run via daemon/interactive CLI or set safety.confirm_destructive = false."
+                            ),
+                        )
+                    else:
+                        spec = self.registry.get(tc.name)
+                        req = ConfirmationRequest(
+                            id=uuid.uuid4().hex[:8],
+                            tool=tc.name,
+                            arguments=dict(tc.arguments),
+                            risk=spec.risk.value if spec else "action",
+                            reason=reason,
+                            timeout_seconds=self.config.safety.confirm_timeout_seconds,
+                        )
+                        await self._emit(
+                            AgentEvent(
+                                state="confirming",
+                                detail=f"Confirm {tc.name}?",
+                                tool=tc.name,
+                            )
+                        )
+                        approved = await self.on_confirm(req)
+                        if approved:
+                            await self._emit(
+                                AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
+                            )
+                            result = await self.registry.execute(
+                                tc.name,
+                                tc.arguments,
+                                dry_run=dry_run,
+                                allow_destructive=allow_destructive,
+                            )
+                        else:
+                            result = ToolResult(
+                                ok=False,
+                                tool=tc.name,
+                                error=f"Action '{tc.name}' was rejected or timed out at local confirmation gate.",
+                            )
+                else:
+                    await self._emit(
+                        AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
+                    )
+                    result = await self.registry.execute(
+                        tc.name,
+                        tc.arguments,
+                        dry_run=dry_run,
+                        allow_destructive=allow_destructive,
+                    )
+
+                total_steps += 1
                 payload = result.to_dict()
                 executed_actions.append(payload)
                 tool_responses.append(
                     ToolResponse(call_id=tc.id, name=tc.name, payload=payload)
                 )
 
+                if result.ok:
+                    consecutive_errors = 0
+                else:
+                    consecutive_errors += 1
+                    if consecutive_errors >= max_consecutive_errors:
+                        err = (
+                            f"Safety circuit breaker: aborted after {consecutive_errors} consecutive tool failures "
+                            f"(last: {result.error})."
+                        )
+                        await self._emit(AgentEvent(state="error", detail=err, ok=False))
+                        return _finalize(
+                            AgentRunResult(
+                                ok=False,
+                                actions=executed_actions,
+                                error=err,
+                                transcript=transcript,
+                            )
+                        )
+
             messages.append(Message(role="tool", tool_responses=tool_responses))
 
-        return AgentRunResult(
-            ok=False,
-            actions=executed_actions,
-            error=f"Exceeded max tool rounds ({self.config.provider.max_tool_rounds}).",
+        return _finalize(
+            AgentRunResult(
+                ok=False,
+                actions=executed_actions,
+                error=f"Exceeded max tool rounds ({self.config.provider.max_tool_rounds}).",
+                transcript=transcript,
+            )
         )

@@ -1,4 +1,4 @@
-"""Command-line interface for Omadive (daemon, voice toggle, MCP server, CLI runner, plugin installer)."""
+"""Command-line interface for Omadive (daemon, voice toggle, local confirmations, doctor, MCP server, plugin installer)."""
 
 from __future__ import annotations
 
@@ -14,10 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from omadive import __version__
-from omadive.agent import DesktopAgent
+from omadive.agent import ConfirmationRequest, DesktopAgent
 from omadive.audio.capture import stream_pipewire_utterances
+from omadive.audit import read_audit_history
 from omadive.config import OmadiveConfig, load_config
 from omadive.daemon import OmadiveDaemon, send_daemon_command, watch_daemon_status
+from omadive.doctor import doctor_to_json, format_doctor_report, run_doctor
 from omadive.mcp_server import run_mcp_http, run_mcp_stdio
 from omadive.providers.factory import create_llm_provider, create_stt_provider
 from omadive.tools import create_default_registry
@@ -50,6 +52,19 @@ def _spawn_background_daemon(config: OmadiveConfig) -> None:
         time.sleep(0.1)
 
 
+async def _terminal_confirm(req: ConfirmationRequest) -> bool:
+    """Interactive terminal approval prompt for destructive commands in standalone CLI mode."""
+    if not sys.stdin.isatty():
+        return False
+    args_str = json.dumps(req.arguments, ensure_ascii=False) if req.arguments else "{}"
+    prompt = f"\n[Safety Gate] Confirm {req.tool}({args_str})? [y/N]: "
+    try:
+        answer = await asyncio.to_thread(input, prompt)
+    except (EOFError, KeyboardInterrupt):
+        return False
+    return answer.strip().lower() in {"y", "yes"}
+
+
 async def _cmd_daemon(config: OmadiveConfig) -> int:
     daemon = OmadiveDaemon(config)
     await daemon.serve_forever()
@@ -74,8 +89,8 @@ async def _cmd_socket_action(
                 res = await send_daemon_command(config.socket_path, payload)
             else:
                 res = await send_daemon_command(config.socket_path, {"cmd": "start"})
-        elif cmd in {"ptt_start", "ptt_stop"}:
-            # Silently ignore PTT key events when the daemon is not running
+        elif cmd in {"ptt_start", "ptt_stop", "abort"}:
+            # Silently ignore PTT / abort hotkey events when daemon is not running
             return 0
         else:
             print(
@@ -108,28 +123,41 @@ async def _cmd_status(config: OmadiveConfig, *, watch: bool, as_json: bool) -> i
     if as_json:
         print(json.dumps(snap, ensure_ascii=False))
     else:
-        print(f"State:   {snap.get('state')}")
-        print(f"Active:  {snap.get('active')}")
-        print(f"Detail:  {snap.get('detail')}")
+        print(f"State:    {snap.get('state')}")
+        print(f"Active:   {snap.get('active')}")
+        if snap.get("provider"):
+            print(f"Provider: {snap.get('provider')}/{snap.get('model')} (stt: {snap.get('stt_provider', 'auto')})")
+        print(f"Detail:   {snap.get('detail')}")
+        if pending := snap.get("pending_confirmation"):
+            print(f"Confirm:  {pending.get('tool')} ({pending.get('id')}) -> run 'omadive confirm' or 'omadive reject'")
         if snap.get("last_reply"):
-            print(f"Reply:   {snap.get('last_reply')}")
+            print(f"Reply:    {snap.get('last_reply')}")
         if snap.get("last_action"):
-            print(f"Action:  {snap.get('last_action')}")
+            print(f"Action:   {snap.get('last_action')}")
         if snap.get("last_error"):
-            print(f"Error:   {snap.get('last_error')}")
+            print(f"Error:    {snap.get('last_error')}")
     return 0
 
 
 async def _cmd_run(config: OmadiveConfig, text: str, *, via_daemon: bool) -> int:
     if via_daemon:
-        res = await send_daemon_command(config.socket_path, {"cmd": "text", "text": text}, timeout=60.0)
+        payload_req: dict[str, Any] = {"cmd": "text", "text": text}
+        if config.safety.mode == "dry-run":
+            payload_req["dry_run"] = True
+        res = await send_daemon_command(config.socket_path, payload_req, timeout=60.0)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok", False) else 1
 
     registry = create_default_registry()
     llm = create_llm_provider(config)
-    stt = create_stt_provider(config)
-    agent = DesktopAgent(config=config, registry=registry, llm_provider=llm, stt_provider=stt)
+    stt = create_stt_provider(config, llm_provider=llm)
+    agent = DesktopAgent(
+        config=config,
+        registry=registry,
+        llm_provider=llm,
+        stt_provider=stt,
+        on_confirm=_terminal_confirm,
+    )
     result = await agent.run_text(text)
     payload: dict[str, Any] = {
         "ok": result.ok,
@@ -145,8 +173,14 @@ async def _cmd_run(config: OmadiveConfig, text: str, *, via_daemon: bool) -> int
 async def _cmd_listen_once(config: OmadiveConfig) -> int:
     registry = create_default_registry()
     llm = create_llm_provider(config)
-    stt = create_stt_provider(config)
-    agent = DesktopAgent(config=config, registry=registry, llm_provider=llm, stt_provider=stt)
+    stt = create_stt_provider(config, llm_provider=llm)
+    agent = DesktopAgent(
+        config=config,
+        registry=registry,
+        llm_provider=llm,
+        stt_provider=stt,
+        on_confirm=_terminal_confirm,
+    )
 
     print("Listening (speak your command now)...", file=sys.stderr, flush=True)
     try:
@@ -160,6 +194,7 @@ async def _cmd_listen_once(config: OmadiveConfig) -> int:
                     json.dumps(
                         {
                             "ok": result.ok,
+                            "transcript": result.transcript,
                             "reply": result.reply,
                             "actions": result.actions,
                             "error": result.error,
@@ -173,6 +208,31 @@ async def _cmd_listen_once(config: OmadiveConfig) -> int:
     except RuntimeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    return 0
+
+
+def _cmd_doctor(config: OmadiveConfig, *, as_json: bool) -> int:
+    checks = run_doctor(config)
+    if as_json:
+        print(doctor_to_json(checks))
+    else:
+        print(format_doctor_report(checks))
+    return 0 if all(c.status != "fail" for c in checks) else 1
+
+
+def _cmd_history(config: OmadiveConfig, *, limit: int, as_json: bool) -> int:
+    entries = read_audit_history(config.safety.audit_log_path, limit=limit)
+    if as_json:
+        print(json.dumps(entries, ensure_ascii=False, indent=2))
+        return 0
+    if not entries:
+        print(f"No audit history recorded yet at {config.safety.audit_log_path}")
+        return 0
+    for e in entries:
+        ts = e.get("ts", "")
+        status = "OK" if e.get("ok") else "ERR"
+        tools = ", ".join(str(a.get("tool")) for a in (e.get("actions") or []) if a.get("tool")) or "none"
+        print(f"[{ts}] {status:3s} ({e.get('provider')}/{e.get('model')}) {e.get('command')} -> [{tools}]")
     return 0
 
 
@@ -256,6 +316,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("stop", help="Stop listening for voice commands")
     sub.add_parser("cancel", help="Immediately abort active voice action and stop listening")
+    sub.add_parser("abort", help="Emergency kill-switch: cancel active run/confirmation while keeping Omadive armed")
+
+    p_confirm = sub.add_parser("confirm", help="Approve a pending destructive action in the daemon")
+    p_confirm.add_argument("id", nargs="?", default=None, help="Optional confirmation ID")
+
+    p_reject = sub.add_parser("reject", help="Reject a pending destructive action in the daemon")
+    p_reject.add_argument("id", nargs="?", default=None, help="Optional confirmation ID")
 
     p_ptt_start = sub.add_parser("ptt-start", help="Start Push-to-Talk recording (bind to key press)")
     p_ptt_start.add_argument(
@@ -273,6 +340,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mode = sub.add_parser("mode", help="Switch live activation mode between 'ptt' (Push-to-Talk) and 'vad' (always-on)")
     p_mode.add_argument("value", choices=["ptt", "vad"], help="Activation mode")
+
+    p_prov = sub.add_parser("provider", help="Hot-swap the running daemon's AI provider/model without restarting")
+    p_prov.add_argument(
+        "name",
+        choices=["gemini", "openai", "anthropic", "openrouter", "ollama", "omarchy"],
+        help="Target LLM provider",
+    )
+    p_prov.add_argument("--model", default=None, help="Optional model name override")
+    p_prov.add_argument(
+        "--stt",
+        choices=["auto", "native", "whisper-cli", "whisper-local", "openai-whisper"],
+        default=None,
+        help="Optional STT provider override",
+    )
+    p_prov.add_argument("--base-url", default=None, help="Optional OpenAI-compatible/Anthropic base URL")
 
     p_status = sub.add_parser("status", help="Show daemon status (or stream JSON updates with --watch)")
     p_status.add_argument("--json", action="store_true", help="Output status as JSON")
@@ -295,6 +377,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Speech onset RMS threshold (default: 300)",
     )
+
+    p_doctor = sub.add_parser("doctor", help="Check Hyprland, PipeWire, whisper-cli, Omarchy, and provider readiness")
+    p_doctor.add_argument("--json", action="store_true", help="Output diagnostics as JSON")
+
+    p_hist = sub.add_parser("history", help="Show recent auditable desktop command history")
+    p_hist.add_argument("-n", "--limit", type=int, default=20, help="Number of recent entries (default: 20)")
+    p_hist.add_argument("--json", action="store_true", help="Output history as JSON")
 
     p_mcp = sub.add_parser("mcp", help="Run the Omadive MCP server exposing all desktop tools")
     p_mcp.add_argument(
@@ -329,14 +418,21 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_tools()
     if args.command == "audio-sources":
         return _cmd_audio_sources()
+    if args.command == "doctor":
+        return _cmd_doctor(config, as_json=args.json)
+    if args.command == "history":
+        return _cmd_history(config, limit=args.limit, as_json=args.json)
     if args.command == "install-plugin":
         return _cmd_install_plugin(enable=args.enable, copy=args.copy)
     if args.command == "daemon":
         return asyncio.run(_cmd_daemon(config))
     if args.command in {"toggle", "start"}:
         return asyncio.run(_cmd_socket_action(config, args.command, autostart=args.autostart))
-    if args.command in {"stop", "cancel"}:
+    if args.command in {"stop", "cancel", "abort"}:
         return asyncio.run(_cmd_socket_action(config, args.command, autostart=False))
+    if args.command in {"confirm", "reject"}:
+        extra = {"id": args.id} if args.id else {}
+        return asyncio.run(_cmd_socket_action(config, args.command, autostart=False, extra=extra))
     if args.command == "ptt-start":
         return asyncio.run(
             _cmd_socket_action(
@@ -350,6 +446,15 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_socket_action(config, "ptt_stop", autostart=False))
     if args.command == "mode":
         return asyncio.run(_cmd_socket_action(config, "set_mode", extra={"mode": args.value}))
+    if args.command == "provider":
+        extra: dict[str, Any] = {"provider": args.name}
+        if args.model is not None:
+            extra["model"] = args.model
+        if args.stt is not None:
+            extra["stt_provider"] = args.stt
+        if args.base_url is not None:
+            extra["base_url"] = args.base_url
+        return asyncio.run(_cmd_socket_action(config, "set_provider", extra=extra))
     if args.command == "status":
         return asyncio.run(_cmd_status(config, watch=args.watch, as_json=args.json))
     if args.command == "run":

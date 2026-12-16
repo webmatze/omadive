@@ -1,0 +1,172 @@
+"""OpenAI-compatible LLM provider (OpenAI, OpenRouter, Ollama, LM Studio, vLLM, omarchy models)."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from omadive.providers.base import LLMProvider, Message, ProviderTurn, ToolCall
+from omadive.providers.http import post_json
+from omadive.tools.registry import ToolSpec
+
+JsonPostFn = Callable[..., Awaitable[dict[str, Any]]]
+
+
+def tool_specs_to_openai_tools(specs: list[ToolSpec]) -> list[dict[str, Any]]:
+    """Convert canonical ToolSpecs to OpenAI Chat Completions tool definitions."""
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": spec.name,
+                "description": spec.description,
+                "parameters": spec.parameters,
+            },
+        }
+        for spec in specs
+    ]
+
+
+def messages_to_openai_messages(system_prompt: str, messages: list[Message]) -> list[dict[str, Any]]:
+    """Convert provider-neutral Messages to OpenAI Chat Completions message list."""
+    out: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    for msg in messages:
+        if msg.role == "user":
+            out.append({"role": "user", "content": msg.text or ""})
+        elif msg.role == "assistant":
+            entry: dict[str, Any] = {"role": "assistant"}
+            if msg.text:
+                entry["content"] = msg.text
+            elif not msg.tool_calls:
+                entry["content"] = ""
+            if msg.tool_calls:
+                entry["tool_calls"] = [
+                    {
+                        "id": tc.id or f"call_{uuid.uuid4().hex[:8]}",
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": json.dumps(tc.arguments, ensure_ascii=False),
+                        },
+                    }
+                    for tc in msg.tool_calls
+                ]
+            out.append(entry)
+        elif msg.role == "tool":
+            for tr in msg.tool_responses:
+                out.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tr.call_id,
+                        "name": tr.name,
+                        "content": json.dumps(tr.payload, ensure_ascii=False),
+                    }
+                )
+    return out
+
+
+def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    if isinstance(raw_args, str):
+        text = raw_args.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else {"value": parsed}
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+class OpenAICompatibleProvider(LLMProvider):
+    """LLMProvider for OpenAI, OpenRouter, Ollama, LM Studio, vLLM, and `omarchy models`."""
+
+    supports_native_audio = False
+
+    def __init__(
+        self,
+        *,
+        name: str = "openai",
+        base_url: str = "https://api.openai.com/v1",
+        model: str = "gpt-4.1-mini",
+        api_key: str | None = None,
+        require_api_key: bool = True,
+        temperature: float = 0.1,
+        timeout_seconds: float = 60.0,
+        extra_headers: dict[str, str] | None = None,
+        http_post: JsonPostFn = post_json,
+    ) -> None:
+        if require_api_key and not api_key:
+            raise RuntimeError(
+                f"API key missing for provider '{name}'. Set the corresponding environment variable or .env entry."
+            )
+        self.name = name
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.api_key = api_key
+        self.temperature = temperature
+        self.timeout_seconds = timeout_seconds
+        self.extra_headers = dict(extra_headers or {})
+        self._http_post = http_post
+
+    async def generate(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[Message],
+        tools: list[ToolSpec],
+    ) -> ProviderTurn:
+        url = f"{self.base_url}/chat/completions"
+        headers = dict(self.extra_headers)
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if self.name == "openrouter":
+            headers.setdefault("HTTP-Referer", "https://github.com/webmatze/omadive")
+            headers.setdefault("X-Title", "Omadive")
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages_to_openai_messages(system_prompt, messages),
+            "temperature": self.temperature,
+        }
+        if tools:
+            payload["tools"] = tool_specs_to_openai_tools(tools)
+            payload["tool_choice"] = "auto"
+
+        data = await self._http_post(
+            url,
+            payload,
+            headers=headers,
+            timeout=self.timeout_seconds,
+        )
+
+        choices = data.get("choices") or []
+        if not choices:
+            return ProviderTurn(text="")
+
+        message = choices[0].get("message") or {}
+        content = message.get("content")
+        if isinstance(content, list):
+            text = "\n".join(
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            ).strip()
+        else:
+            text = str(content or "").strip()
+
+        tool_calls: list[ToolCall] = []
+        for idx, raw_tc in enumerate(message.get("tool_calls") or []):
+            fn = raw_tc.get("function") or {}
+            fn_name = str(fn.get("name") or "").strip()
+            if not fn_name:
+                continue
+            call_id = str(raw_tc.get("id") or f"call_{idx}_{fn_name}")
+            args = _parse_tool_arguments(fn.get("arguments"))
+            tool_calls.append(ToolCall(id=call_id, name=fn_name, arguments=args))
+
+        return ProviderTurn(text=text, tool_calls=tool_calls, raw_content=message)
