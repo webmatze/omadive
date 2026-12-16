@@ -59,7 +59,7 @@ async def test_gemini_provider_generate_parses_tool_calls() -> None:
             )
 
     fake_client = SimpleNamespace(aio=SimpleNamespace(models=FakeModels()))
-    provider = GeminiProvider(client=fake_client, model="gemini-2.5-flash")
+    provider = GeminiProvider(client=fake_client, model="gemini-3.5-flash-lite")
     reg = create_default_registry()
 
     turn = await provider.generate(
@@ -67,7 +67,7 @@ async def test_gemini_provider_generate_parses_tool_calls() -> None:
         messages=[Message(role="user", text="Switch to workspace 2")],
         tools=reg.list_specs(),
     )
-    assert captured["model"] == "gemini-2.5-flash"
+    assert captured["model"] == "gemini-3.5-flash-lite"
     assert len(turn.tool_calls) == 1
     assert turn.tool_calls[0].name == "switch_workspace"
     assert turn.tool_calls[0].arguments == {"target": "2"}

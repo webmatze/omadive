@@ -61,7 +61,7 @@ class ProviderConfig(BaseModel):
     """AI provider selection and model settings."""
 
     provider: Literal["gemini", "openai", "anthropic", "ollama"] = "gemini"
-    model: str = "gemini-2.5-flash"
+    model: str = "gemini-3.5-flash-lite"
     stt_provider: Literal["native", "whisper-local", "openai-whisper"] = "native"
     api_key_env: str = "GEMINI_API_KEY"
     base_url: str | None = None

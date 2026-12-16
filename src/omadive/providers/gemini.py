@@ -72,7 +72,7 @@ class GeminiProvider(LLMProvider):
         self,
         *,
         api_key: str | None = None,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         temperature: float = 0.1,
         client: Any | None = None,
     ) -> None:

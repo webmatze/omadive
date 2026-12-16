@@ -104,7 +104,7 @@ One canonical `ToolRegistry` powers **both** your live voice assistant and the *
 - **Omarchy Linux** (Hyprland 0.55+ Lua API & Quickshell)
 - **PipeWire** (`pw-record` / `wpctl`), `wtype`, `wl-copy`, `playerctl` (pre-installed on Omarchy)
 - **[`uv`](https://docs.astral.sh/uv/)** (Python 3.11+)
-- A **Google Gemini API key** (free tier works great with `gemini-2.5-flash`)
+- A **Google Gemini API key** (free tier works great with `gemini-3.5-flash-lite`)
 
 ### 1. Clone & Install
 
@@ -220,7 +220,7 @@ language = "en" # "en", "de", "auto", etc.
 
 [provider]
 provider = "gemini"
-model = "gemini-2.5-flash"
+model = "gemini-3.5-flash-lite"
 temperature = 0.1
 
 [audio]
