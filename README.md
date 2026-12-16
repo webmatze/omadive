@@ -137,9 +137,10 @@ Click the new microphone icon in your top bar to arm Omadive:
 | 🔵 Blue (`󰍬`) | `armed` / `listening` | Ready (in PTT mode, mic is **still off** until you hold your key) |
 | 🟢 Green (`󰍬`) | `recording` / `speech` | Actively recording your voice command |
 | 🟡 Yellow (`󰔟`) | `thinking` / `executing` | AI planning & executing desktop actions |
+| 🟠 Orange (`󰀦`) | `confirming` | Waiting for local approval (Left-click: Approve · Right-click: Reject) |
 | 🔴 Red (`󰍭`) | `error` | Error (hover tooltip for details) |
 
-> **Left-click:** Toggle On/Off (auto-starts daemon) · **Right-click:** Instant stop / cancel
+> **Left-click:** Toggle On/Off (or Approve when confirming) · **Right-click:** Instant stop / cancel (or Reject when confirming)
 
 ### 4. Add Push-to-Talk to `~/.config/hypr/hyprland.lua`
 
@@ -238,11 +239,27 @@ notify_on_action = false
 ### Useful CLI Commands
 
 ```bash
-# Inspect all 23 registered tools
+# Inspect all 37 registered tools (Hyprland, Wayland, System, and Omarchy-native)
 omadive tools
 
+# Verify Hyprland, PipeWire, whisper-cli, Omarchy, and provider readiness
+omadive doctor
+
+# Hot-swap your running daemon to 100% local Ollama or Omarchy Models without restarting
+omadive provider ollama --model qwen2.5:7b --stt whisper-cli
+omadive provider omarchy --stt whisper-cli
+omadive provider gemini
+
+# Approve / reject pending destructive actions or abort immediately
+omadive confirm
+omadive reject
+omadive abort
+
+# Inspect auditable command history
+omadive history -n 20
+
 # Dry-run any command safely without touching your desktop
-omadive --dry-run run "Move Firefox to workspace 3 and make the terminal wider"
+omadive --dry-run run "Switch theme to Nord and move Firefox to workspace 3"
 omadive run "Open a terminal on workspace 2"
 
 # Switch live between Push-to-Talk and continuous VAD listening
@@ -275,10 +292,11 @@ systemctl --user enable --now omadive.service
 | Provider | Audio Input | Status |
 |---|---|---|
 | **Google Gemini** (`google-genai`) | Native audio + tool calling (single roundtrip) | ✅ **Available now** |
-| **OpenAI** (GPT-4o / Realtime / Whisper) | Native Realtime or Whisper + Tools | 🔜 **Coming soon** |
-| **Anthropic Claude** | Modular STT + Claude Tool Use | 🔜 **Coming soon** |
-| **OpenRouter** | Modular STT + any OpenRouter model | 🔜 **Coming soon** |
-| **100% Local Offline** (`Ollama` / `vLLM` + `faster-whisper` / `whisper.cpp`) | Fully local, zero cloud traffic | 🔜 **Coming soon** |
+| **OpenAI** (GPT-4.1 / GPT-4o) | Local `whisper-cli` or OpenAI Whisper + Tools | ✅ **Available now** |
+| **Anthropic Claude** | Local `whisper-cli` + Claude Tool Use | ✅ **Available now** |
+| **OpenRouter** | Local `whisper-cli` + any OpenRouter model | ✅ **Available now** |
+| **100% Local Offline (`Ollama` / `vLLM` / `LM Studio`)** | Local `whisper-cli` (whisper.cpp), zero cloud traffic | ✅ **Available now** |
+| **Omarchy Models (`omarchy models`)** | Auto-discovers local & Tailnet models + `whisper-cli` | ✅ **Available now** |
 
 ---
 
@@ -292,17 +310,22 @@ systemctl --user enable --now omadive.service
 - [x] Google Gemini native audio-to-tool-calling provider
 - [x] Full MCP server (`stdio` + Streamable HTTP) exposing all tools & desktop state resources
 
-### Phase 2 — Computer Use: Screen Vision & Mouse Control *(🔜 Coming Soon)*
-- [ ] On-demand screen vision (`grim` + PipeWire / Hyprland screencopy) — only captures when in-app interaction is needed
-- [ ] Native Wayland mouse control (click, double-click, right-click, drag, scroll via `zwlr_virtual_pointer_v1` / `ydotool`)
-- [ ] Live on-screen HUD overlay (live transcript, action preview, visual click pointer like Skydive)
-- [ ] Interactive voice/keyboard confirmation prompts for destructive actions
-- [ ] Multi-provider adapters: **OpenAI, Anthropic, OpenRouter**
+### Phase 2A — Local-First, Omarchy Superpowers & Safety Gates *(✅ Shipped)*
+- [x] Multi-provider support: **Gemini, OpenAI, Anthropic, OpenRouter, Ollama, and `omarchy models`** with live hot-swap (`omadive provider ...`)
+- [x] **100% Local Offline Mode:** Zero-dependency `whisper-cli` (whisper.cpp) STT + Ollama / `omarchy models`
+- [x] **14 Omarchy-native tools** (37 total): themes, nightlight, DND, stay-awake, zen fullscreen desktop, bar, window gaps, transparency, workspace layouts, brightness, power profiles, reminders, and OSD
+- [x] **Hardware-gated local confirmation** for destructive actions (click Omarchy bar icon or `omadive confirm`/`reject`), loop circuit-breakers, `omadive abort`, structured JSONL audit log (`omadive history`), and `omadive doctor`
+- [x] Short-term cross-app session memory for natural follow-up commands & native `omarchy osd` feedback
 
-### Phase 3 — Real-Time Streaming & 100% Local Offline Mode *(🗺️ Planned)*
-- [ ] **100% Local Offline Stack:** Ollama / vLLM + `faster-whisper` / `whisper.cpp` (zero cloud dependency)
-- [ ] **Local Neural VAD & Wake Word:** Silero VAD + optional local wake word (*"Hey Omadive"* via `openWakeWord`)
-- [ ] **Real-Time Bidirectional Voice:** Gemini Live API & OpenAI Realtime API with instant barge-in interruption
+### Phase 2B — Computer Use: Screen Vision & Wayland Mouse Control *(🔜 Up Next)*
+- [ ] Semantic screen perception: Linux **AT-SPI Accessibility Tree** + window-scoped `grim` screenshots with normalized `0–1000` coordinates
+- [ ] Native Wayland mouse control (click, double-click, right-click, drag, scroll via `zwlr_virtual_pointer_v1` / `ydotool`) with instant physical takeover
+- [ ] Click-through Quickshell Layer-Shell target overlay (`--show` / visual click preview)
+
+### Phase 3 — Real-Time Streaming & Pluggable Vision Motors *(🗺️ Planned)*
+- [ ] **Real-Time Bidirectional Voice:** Gemini Live API & OpenAI Realtime API with instant barge-in interruption + optional `omarchy voice say` TTS
+- [ ] **Pluggable Live Vision-Motor Workers:** WebSocket/MCP bridge to dedicated local action models (`Dexter-1 0.8B`, `Valen-Decision-1.5`)
+- [ ] **Local Fast-Path Pre-Router** (<30 ms instant execution for common commands) & Coding-Agent handoff
 - [ ] **AUR / Omarchy Plugin Registry Packaging:** One-command install via `omarchy plugin add`
 
 ---

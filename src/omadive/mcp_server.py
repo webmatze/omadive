@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -22,6 +23,7 @@ from starlette.routing import Mount
 from starlette.types import Receive, Scope, Send
 
 from omadive import __version__
+from omadive.audit import AuditLogger
 from omadive.tools import ToolRegistry, ToolRisk, create_default_registry
 
 RESOURCES: list[tuple[str, str, str, str]] = [
@@ -54,14 +56,36 @@ def _tool_annotations(risk: ToolRisk) -> types.ToolAnnotations:
     )
 
 
+_REDACTED_ARG_TOOLS: dict[str, set[str]] = {
+    "type_text": {"text"},
+    "set_clipboard": {"text"},
+}
+
+
+def _redact_audit_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
+    sensitive_keys = _REDACTED_ARG_TOOLS.get(tool_name)
+    if not sensitive_keys:
+        return args
+    redacted: dict[str, Any] = {}
+    for k, v in args.items():
+        if k in sensitive_keys and isinstance(v, str):
+            redacted[k] = f"<redacted: {len(v)} chars>"
+        else:
+            redacted[k] = v
+    return redacted
+
+
 def create_mcp_server(
     registry: ToolRegistry | None = None,
     *,
     dry_run: bool = False,
-    allow_destructive: bool = True,
+    allow_destructive: bool = False,
+    blocked_tools: set[str] | None = None,
+    audit_logger: AuditLogger | None = None,
 ) -> Server[Any]:
     """Build an MCP Server dynamically backed by the canonical ToolRegistry."""
     reg = registry or create_default_registry()
+    blocked_set = set(blocked_tools or ())
 
     async def handle_list_tools(
         _ctx: Any,
@@ -82,13 +106,41 @@ def create_mcp_server(
         _ctx: Any,
         params: types.CallToolRequestParams,
     ) -> types.CallToolResult:
-        res = await reg.execute(
-            params.name,
-            dict(params.arguments or {}),
-            dry_run=dry_run,
-            allow_destructive=allow_destructive,
-        )
-        payload = res.to_dict()
+        started = time.monotonic()
+        args = dict(params.arguments or {})
+        if params.name in blocked_set and not dry_run:
+            payload: dict[str, Any] = {
+                "ok": False,
+                "tool": params.name,
+                "error": (
+                    f"Tool '{params.name}' is blocked over MCP by safety.confirm_tools policy. "
+                    "Pass --allow-destructive or set safety.mode = 'permissive' to allow it."
+                ),
+            }
+            res_ok = False
+            res_error: str | None = payload["error"]
+        else:
+            res = await reg.execute(
+                params.name,
+                args,
+                dry_run=dry_run,
+                allow_destructive=allow_destructive,
+            )
+            payload = res.to_dict()
+            res_ok = res.ok
+            res_error = res.error
+        if audit_logger is not None:
+            safe_args = _redact_audit_args(params.name, args)
+            audit_logger.record(
+                source="mcp",
+                provider="mcp",
+                model="client",
+                command=f"{params.name}({json.dumps(safe_args, ensure_ascii=False)})",
+                actions=[payload],
+                ok=res_ok,
+                error=res_error,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
         return types.CallToolResult(
             content=[
                 types.TextContent(
@@ -97,7 +149,7 @@ def create_mcp_server(
                 )
             ],
             structured_content=payload,
-            is_error=not res.ok,
+            is_error=not res_ok,
         )
 
     async def handle_list_resources(
@@ -156,13 +208,17 @@ async def run_mcp_stdio(
     registry: ToolRegistry | None = None,
     *,
     dry_run: bool = False,
-    allow_destructive: bool = True,
+    allow_destructive: bool = False,
+    blocked_tools: set[str] | None = None,
+    audit_logger: AuditLogger | None = None,
 ) -> None:
     """Run the Omadive MCP server over standard input/output (stdio)."""
     server = create_mcp_server(
         registry,
         dry_run=dry_run,
         allow_destructive=allow_destructive,
+        blocked_tools=blocked_tools,
+        audit_logger=audit_logger,
     )
     async with stdio_server() as (read_stream, write_stream):
         await server.run(
@@ -176,7 +232,9 @@ def create_mcp_http_app(
     registry: ToolRegistry | None = None,
     *,
     dry_run: bool = False,
-    allow_destructive: bool = True,
+    allow_destructive: bool = False,
+    blocked_tools: set[str] | None = None,
+    audit_logger: AuditLogger | None = None,
     path: str = "/mcp",
 ) -> Starlette:
     """Create a Starlette ASGI app exposing the MCP server via Streamable HTTP."""
@@ -184,6 +242,8 @@ def create_mcp_http_app(
         registry,
         dry_run=dry_run,
         allow_destructive=allow_destructive,
+        blocked_tools=blocked_tools,
+        audit_logger=audit_logger,
     )
     session_manager = StreamableHTTPSessionManager(app=server, stateless=True)
 
@@ -208,13 +268,17 @@ async def run_mcp_http(
     port: int = 8765,
     path: str = "/mcp",
     dry_run: bool = False,
-    allow_destructive: bool = True,
+    allow_destructive: bool = False,
+    blocked_tools: set[str] | None = None,
+    audit_logger: AuditLogger | None = None,
 ) -> None:
     """Serve the Omadive MCP server over Streamable HTTP using uvicorn."""
     app = create_mcp_http_app(
         registry,
         dry_run=dry_run,
         allow_destructive=allow_destructive,
+        blocked_tools=blocked_tools,
+        audit_logger=audit_logger,
         path=path,
     )
     config = uvicorn.Config(app, host=host, port=port, log_level="info")

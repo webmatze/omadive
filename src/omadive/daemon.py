@@ -1,4 +1,4 @@
-"""Local Unix-socket daemon powering Push-to-Talk & VAD voice control and Omarchy BarWidget live status."""
+"""Local Unix-socket daemon powering Push-to-Talk & VAD voice control, local confirmations, hot-swap providers, and Omarchy BarWidget live status."""
 
 from __future__ import annotations
 
@@ -6,20 +6,21 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import signal
 import time
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
-from omadive.agent import AgentEvent, DesktopAgent
+from omadive.agent import AgentEvent, ConfirmationRequest, DesktopAgent, SessionMemory
 from omadive.audio.capture import (
     AudioEvent,
     PushToTalkClip,
     PushToTalkRecorder,
     stream_pipewire_utterances,
 )
-from omadive.config import AudioConfig, OmadiveConfig
+from omadive.config import DEFAULT_PROVIDER_MODELS, AudioConfig, OmadiveConfig
 from omadive.providers.factory import create_llm_provider, create_stt_provider
 from omadive.tools import ToolRegistry, create_default_registry
 
@@ -38,13 +39,21 @@ class OmadiveDaemon:
         agent: DesktopAgent | None = None,
         audio_stream_factory: AudioStreamFactory = stream_pipewire_utterances,
         ptt_recorder_factory: PTTRecorderFactory = PushToTalkRecorder,
+        osd_runner: Callable[[str, str | None], Any] | None = None,
     ) -> None:
         self.config = config
+        self._initial_provider_config = config.provider.model_copy(deep=True)
         self.registry = registry or create_default_registry()
         self._injected_agent = agent
         self._agent: DesktopAgent | None = agent
+        self._memory = (
+            agent.memory
+            if agent is not None
+            else SessionMemory(max_turns=config.memory.max_turns if config.memory.enabled else 0)
+        )
         self._audio_stream_factory = audio_stream_factory
         self._ptt_recorder_factory = ptt_recorder_factory
+        self._osd_runner = osd_runner
 
         self.active: bool = False
         self.state: str = "off"
@@ -58,6 +67,8 @@ class OmadiveDaemon:
         self._active_run_task: asyncio.Task[Any] | None = None
         self._ptt_recorder: Any | None = None
         self._ptt_forced: bool = False
+        self._pending_confirmation: dict[str, Any] | None = None
+        self._confirm_future: asyncio.Future[bool] | None = None
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._server: asyncio.AbstractServer | None = None
         self._stop_event = asyncio.Event()
@@ -75,12 +86,42 @@ class OmadiveDaemon:
             "detail": self.detail,
             "provider": self.config.provider.provider,
             "model": self.config.provider.model,
+            "stt_provider": self.config.provider.stt_provider,
             "safety_mode": self.config.safety.mode,
+            "pending_confirmation": self._pending_confirmation,
             "last_reply": self.last_reply,
             "last_action": self.last_action,
             "last_error": self.last_error,
             "updated_at": round(self.updated_at, 3),
         }
+
+    def _notify_osd(self, message: str, *, icon: str | None = None) -> None:
+        """Emit a non-blocking Omarchy Quickshell OSD banner when enabled."""
+        if not self.config.safety.osd_feedback or not message.strip():
+            return
+        if self._osd_runner is not None:
+            with contextlib.suppress(Exception):
+                self._osd_runner(message, icon)
+            return
+        omarchy_bin = shutil.which("omarchy")
+        if not omarchy_bin:
+            return
+        cmd = [omarchy_bin, "osd", "-m", message.strip()[:120]]
+        if icon:
+            cmd.extend(["-i", icon])
+
+        async def _fire() -> None:
+            with contextlib.suppress(Exception):
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+
+        with contextlib.suppress(RuntimeError):
+            asyncio.create_task(_fire())
 
     def _set_state(
         self,
@@ -114,16 +155,19 @@ class OmadiveDaemon:
     def _ensure_agent(self) -> DesktopAgent:
         if self._agent is None:
             llm = create_llm_provider(self.config)
-            stt = create_stt_provider(self.config)
+            stt = create_stt_provider(self.config, llm_provider=llm)
             self._agent = DesktopAgent(
                 config=self.config,
                 registry=self.registry,
                 llm_provider=llm,
                 stt_provider=stt,
                 on_event=self._on_agent_event,
+                on_confirm=self._request_confirmation,
+                memory=self._memory,
             )
         else:
             self._agent.on_event = self._on_agent_event
+            self._agent.on_confirm = self._request_confirmation
         return self._agent
 
     async def _on_agent_event(self, event: AgentEvent) -> None:
@@ -132,6 +176,158 @@ class OmadiveDaemon:
             detail=event.detail,
             last_action=event.tool if event.tool else None,
         )
+
+    async def _request_confirmation(self, req: ConfirmationRequest) -> bool:
+        """Hardware-gated local approval hook: waits for bar click or CLI `omadive confirm`/`reject`."""
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[bool] = loop.create_future()
+        self._confirm_future = future
+        self._pending_confirmation = {
+            "id": req.id,
+            "tool": req.tool,
+            "arguments": req.arguments,
+            "risk": req.risk,
+            "reason": req.reason,
+            "expires_at": round(time.time() + req.timeout_seconds, 3),
+        }
+        arg_preview = json.dumps(req.arguments, ensure_ascii=False) if req.arguments else ""
+        detail = f"Confirm {req.tool}{(' ' + arg_preview) if arg_preview else ''}? (Click bar or run omadive confirm)"
+        self._set_state("confirming", detail=detail)
+        self._notify_osd(f"Confirm: {req.tool}?", icon="dialog-warning")
+
+        try:
+            return bool(await asyncio.wait_for(future, timeout=req.timeout_seconds))
+        except TimeoutError:
+            return False
+        finally:
+            if self._confirm_future is future:
+                self._pending_confirmation = None
+                self._confirm_future = None
+
+    def resolve_confirmation(
+        self,
+        approved: bool,
+        *,
+        confirmation_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Approve or reject the currently pending local confirmation request."""
+        pending = self._pending_confirmation
+        future = self._confirm_future
+        if pending is None or future is None or future.done():
+            return {
+                "ok": False,
+                "error": "No pending confirmation request.",
+                "status": self.snapshot(),
+            }
+        if confirmation_id and pending.get("id") != confirmation_id:
+            return {
+                "ok": False,
+                "error": f"Confirmation ID mismatch (expected {pending.get('id')}).",
+                "status": self.snapshot(),
+            }
+        future.set_result(bool(approved))
+        verb = "Approved" if approved else "Rejected"
+        self._notify_osd(f"{verb}: {pending.get('tool')}")
+        return {
+            "ok": True,
+            "approved": bool(approved),
+            "confirmation": pending,
+            "status": self.snapshot(),
+        }
+
+    async def set_provider(
+        self,
+        provider: str,
+        *,
+        model: str | None = None,
+        stt_provider: str | None = None,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Hot-swap the active LLM / STT provider without restarting the daemon."""
+        norm = provider.strip().lower()
+        valid = {"gemini", "openai", "anthropic", "openrouter", "ollama", "omarchy"}
+        if norm not in valid:
+            raise ValueError(f"Unsupported provider '{provider}'. Choose from {sorted(valid)}.")
+
+        prev_cfg = self.config.provider.model_copy(deep=True)
+        provider_changed = prev_cfg.provider != norm
+        returning_to_initial = norm == self._initial_provider_config.provider.lower()
+        self.config.provider.provider = norm  # type: ignore[assignment]
+        if model:
+            self.config.provider.model = model.strip()
+        elif provider_changed:
+            if returning_to_initial:
+                self.config.provider.model = self._initial_provider_config.model
+            else:
+                self.config.provider.model = DEFAULT_PROVIDER_MODELS.get(norm, self.config.provider.model)
+        if stt_provider:
+            self.config.provider.stt_provider = stt_provider.strip().lower()  # type: ignore[assignment]
+        elif provider_changed:
+            self.config.provider.stt_provider = (
+                self._initial_provider_config.stt_provider if returning_to_initial else "auto"
+            )
+        if base_url is not None:
+            self.config.provider.base_url = base_url.strip() or None
+        elif provider_changed:
+            self.config.provider.base_url = (
+                self._initial_provider_config.base_url if returning_to_initial else None
+            )
+        if provider_changed:
+            self.config.provider.api_key_env = (
+                self._initial_provider_config.api_key_env if returning_to_initial else None
+            )
+            self.config.provider.extra_headers = (
+                dict(self._initial_provider_config.extra_headers) if returning_to_initial else {}
+            )
+
+        try:
+            llm = create_llm_provider(self.config)
+            stt = create_stt_provider(self.config, llm_provider=llm)
+        except Exception:
+            self.config.provider = prev_cfg
+            raise
+
+        # Reflect resolved auto-discovered model (e.g. from `omarchy models`) in live status
+        if getattr(llm, "model", None) and self.config.provider.model == "auto":
+            self.config.provider.model = str(getattr(llm, "model"))
+
+        self._agent = DesktopAgent(
+            config=self.config,
+            registry=self.registry,
+            llm_provider=llm,
+            stt_provider=stt,
+            on_event=self._on_agent_event,
+            on_confirm=self._request_confirmation,
+            memory=self._memory,
+        )
+        detail = f"Provider switched to {norm}/{self.config.provider.model}"
+        self._set_state(self.state, detail=detail, last_error="")
+        self._notify_osd(detail)
+        return self.snapshot()
+
+    async def abort_current_action(self) -> dict[str, Any]:
+        """Emergency kill-switch: immediately cancel any in-flight recording, confirmation, or tool loop."""
+        if self._ptt_recorder is not None:
+            with contextlib.suppress(Exception):
+                await self._ptt_recorder.cancel()
+            self._ptt_recorder = None
+            self._ptt_forced = False
+
+        if self._confirm_future is not None and not self._confirm_future.done():
+            self._confirm_future.cancel()
+        self._pending_confirmation = None
+        self._confirm_future = None
+
+        if self._active_run_task and not self._active_run_task.done():
+            self._active_run_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._active_run_task
+        self._active_run_task = None
+
+        next_state, _ = self._idle_active_state() if self.active else ("off", "Inactive")
+        self._set_state(next_state, detail="Aborted")
+        self._notify_osd("Omadive: Aborted")
+        return self.snapshot()
 
     async def start_listening(self) -> dict[str, Any]:
         if self.active:
@@ -159,6 +355,11 @@ class OmadiveDaemon:
     async def stop_listening(self) -> dict[str, Any]:
         self.active = False
         self._ptt_forced = False
+
+        if self._confirm_future is not None and not self._confirm_future.done():
+            self._confirm_future.cancel()
+        self._pending_confirmation = None
+        self._confirm_future = None
 
         if self._ptt_recorder is not None:
             with contextlib.suppress(Exception):
@@ -208,6 +409,15 @@ class OmadiveDaemon:
                 "status": self.snapshot(),
             }
 
+        if self._pending_confirmation is not None or (
+            self._active_run_task is not None and not self._active_run_task.done()
+        ):
+            return {
+                "ok": False,
+                "error": "Another command or confirmation is already in progress. Confirm, reject, or abort it first.",
+                "status": self.snapshot(),
+            }
+
         if self._ptt_recorder is not None and self._ptt_recorder.is_recording:
             return {"ok": True, "recording": True, "status": self.snapshot()}
 
@@ -252,6 +462,16 @@ class OmadiveDaemon:
                 "status": self.snapshot(),
             }
 
+        if self._pending_confirmation is not None or (
+            self._active_run_task is not None and not self._active_run_task.done()
+        ):
+            return {
+                "ok": False,
+                "sent": False,
+                "error": "Another command or confirmation is already in progress. Confirm, reject, or abort it first.",
+                "status": self.snapshot(),
+            }
+
         # Run agent processing asynchronously so key-release returns immediately
         self._active_run_task = asyncio.create_task(
             self._process_ptt_clip(clip, forced=forced),
@@ -269,7 +489,7 @@ class OmadiveDaemon:
         try:
             result = await agent.run_audio(clip.wav_bytes)
         except asyncio.CancelledError:
-            idle_state, idle_detail = self._idle_active_state() if self.active else ("off", "Inactive")
+            idle_state, _ = self._idle_active_state() if self.active else ("off", "Inactive")
             self._set_state(idle_state, detail="Cancelled")
             raise
         except Exception as exc:
@@ -285,21 +505,33 @@ class OmadiveDaemon:
                 self._set_state(next_state, detail=default_detail)
             else:
                 last_act = result.actions[-1]["tool"] if result.actions else self.last_action
+                reply_text = result.reply or "Done"
                 self._set_state(
                     next_state,
-                    detail=result.reply or "Done",
+                    detail=reply_text,
                     last_reply=result.reply,
                     last_action=last_act,
                     last_error="",
                 )
+                self._notify_osd(reply_text)
         else:
             self._set_state(
                 next_state if self.active else "error",
                 detail=f"Error: {result.error}",
                 last_error=result.error or "Unknown error",
             )
+            self._notify_osd(f"Error: {result.error}", icon="dialog-error")
 
-    async def run_text_command(self, text: str) -> dict[str, Any]:
+    async def run_text_command(self, text: str, *, dry_run: bool | None = None) -> dict[str, Any]:
+        if self._pending_confirmation is not None or (
+            self._active_run_task is not None and not self._active_run_task.done()
+        ):
+            return {
+                "ok": False,
+                "error": "Another command or confirmation is already in progress. Confirm, reject, or abort it first.",
+                "status": self.snapshot(),
+            }
+
         try:
             agent = self._ensure_agent()
         except Exception as exc:
@@ -307,7 +539,7 @@ class OmadiveDaemon:
             return {"ok": False, "error": str(exc), "status": self.snapshot()}
 
         prev_state, prev_detail = self._idle_active_state() if self.active else ("off", "Ready")
-        task = asyncio.create_task(agent.run_text(text))
+        task = asyncio.create_task(agent.run_text(text, dry_run=dry_run))
         self._active_run_task = task
         try:
             result = await task
@@ -315,7 +547,8 @@ class OmadiveDaemon:
             self._set_state(prev_state, detail="Cancelled")
             return {"ok": False, "error": "Cancelled", "status": self.snapshot()}
         finally:
-            self._active_run_task = None
+            if self._active_run_task is task:
+                self._active_run_task = None
 
         if result.ok:
             last_act = result.actions[-1]["tool"] if result.actions else self.last_action
@@ -326,6 +559,8 @@ class OmadiveDaemon:
                 last_action=last_act,
                 last_error="",
             )
+            if result.reply and not result.noop:
+                self._notify_osd(result.reply)
         else:
             self._set_state(
                 "error" if not self.active else prev_state,
@@ -342,20 +577,35 @@ class OmadiveDaemon:
         }
 
     async def _voice_loop(self) -> None:
-        agent = self._ensure_agent()
+        self._ensure_agent()
         try:
             async for event in self._audio_stream_factory(self.config.audio):
                 if not self.active:
                     break
                 if event.kind == "speech_start":
-                    self._set_state("speech", detail="Speech detected...")
+                    if self._pending_confirmation is None and (
+                        self._active_run_task is None or self._active_run_task.done()
+                    ):
+                        self._set_state("speech", detail="Speech detected...")
                 elif event.kind == "utterance":
+                    if self._pending_confirmation is not None or (
+                        self._active_run_task is not None and not self._active_run_task.done()
+                    ):
+                        continue
+                    agent = self._ensure_agent()
                     task = asyncio.create_task(agent.run_audio(event.wav_bytes))
                     self._active_run_task = task
                     try:
                         result = await task
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if not self.active or (current is not None and current.cancelling() > 0):
+                            raise
+                        self._set_state("listening", detail="Aborted")
+                        continue
                     finally:
-                        self._active_run_task = None
+                        if self._active_run_task is task:
+                            self._active_run_task = None
 
                     if not self.active:
                         break
@@ -364,13 +614,15 @@ class OmadiveDaemon:
                             self._set_state("listening", detail="Listening...")
                         else:
                             last_act = result.actions[-1]["tool"] if result.actions else self.last_action
+                            reply_text = result.reply or "Done"
                             self._set_state(
                                 "listening",
-                                detail=result.reply or "Done",
+                                detail=reply_text,
                                 last_reply=result.reply,
                                 last_action=last_act,
                                 last_error="",
                             )
+                            self._notify_osd(reply_text)
                     else:
                         self._set_state(
                             "listening",
@@ -410,6 +662,15 @@ class OmadiveDaemon:
             elif cmd in {"stop", "cancel"}:
                 snap = await self.stop_listening()
                 await self._write_json(writer, {"ok": True, "status": snap})
+            elif cmd == "abort":
+                snap = await self.abort_current_action()
+                await self._write_json(writer, {"ok": True, "status": snap})
+            elif cmd == "confirm":
+                res = self.resolve_confirmation(True, confirmation_id=req.get("id"))
+                await self._write_json(writer, res)
+            elif cmd == "reject":
+                res = self.resolve_confirmation(False, confirmation_id=req.get("id"))
+                await self._write_json(writer, res)
             elif cmd == "ptt_start":
                 res = await self.ptt_start(force=bool(req.get("force", False)))
                 await self._write_json(writer, res)
@@ -422,9 +683,27 @@ class OmadiveDaemon:
                     await self._write_json(writer, {"ok": True, "status": snap})
                 except ValueError as exc:
                     await self._write_json(writer, {"ok": False, "error": str(exc)})
+            elif cmd == "set_provider":
+                try:
+                    snap = await self.set_provider(
+                        str(req.get("provider", "")),
+                        model=req.get("model"),
+                        stt_provider=req.get("stt_provider"),
+                        base_url=req.get("base_url"),
+                    )
+                    await self._write_json(writer, {"ok": True, "status": snap})
+                except Exception as exc:
+                    await self._write_json(writer, {"ok": False, "error": str(exc), "status": self.snapshot()})
+            elif cmd == "clear_memory":
+                self._memory.clear()
+                await self._write_json(writer, {"ok": True, "status": self.snapshot()})
             elif cmd == "text":
                 text = str(req.get("text", ""))
-                res = await self.run_text_command(text)
+                req_dry_run = bool(req.get("dry_run")) if req.get("dry_run") is not None else False
+                res = await self.run_text_command(
+                    text,
+                    dry_run=True if req_dry_run else None,
+                )
                 await self._write_json(writer, res)
             elif cmd == "subscribe":
                 queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
@@ -520,6 +799,7 @@ async def watch_daemon_status(socket_path: Path) -> AsyncIterator[dict[str, Any]
                 "state": "stopped",
                 "mode": "ptt",
                 "detail": "Daemon not running (click to start)",
+                "pending_confirmation": None,
                 "last_reply": "",
                 "last_action": "",
                 "last_error": "",

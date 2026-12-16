@@ -7,7 +7,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def default_config_path() -> Path:
@@ -57,24 +57,82 @@ class AudioConfig(BaseModel):
     pw_target: str | None = None
 
 
+def default_state_dir() -> Path:
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "state"
+    return base / "omadive"
+
+
+def default_audit_log_path() -> Path:
+    return default_state_dir() / "history.jsonl"
+
+
+DEFAULT_PROVIDER_MODELS: dict[str, str] = {
+    "gemini": "gemini-3.5-flash-lite",
+    "openai": "gpt-4.1-mini",
+    "anthropic": "claude-sonnet-4-5",
+    "openrouter": "google/gemini-2.5-flash",
+    "ollama": "qwen2.5:7b",
+    "omarchy": "auto",
+}
+
+
 class ProviderConfig(BaseModel):
     """AI provider selection and model settings."""
 
-    provider: Literal["gemini", "openai", "anthropic", "ollama"] = "gemini"
-    model: str = "gemini-3.5-flash-lite"
-    stt_provider: Literal["native", "whisper-local", "openai-whisper"] = "native"
-    api_key_env: str = "GEMINI_API_KEY"
+    provider: Literal["gemini", "openai", "anthropic", "openrouter", "ollama", "omarchy"] = "gemini"
+    model: str = ""
+    stt_provider: Literal["auto", "native", "whisper-cli", "whisper-local", "openai-whisper"] = "auto"
+    api_key_env: str | None = None
     base_url: str | None = None
     temperature: float = 0.1
     max_tool_rounds: int = 6
+    timeout_seconds: float = 60.0
+    # Local whisper.cpp (`whisper-cli`) settings
+    whisper_bin: str = "whisper-cli"
+    whisper_model: str | None = None
+    whisper_language: str | None = None
+    whisper_prompt: str = (
+        "Omarchy, Hyprland, Workspace, Terminal, Browser, Firefox, Chromium, Theme, "
+        "Catppuccin, Everforest, Gruvbox, Nord, Rose Pine, Kanagawa, Matte Black, "
+        "Nightlight, Fullscreen, Floating, Volume, Brightness, Reminder."
+    )
+    whisper_threads: int = 4
+    whisper_no_gpu: bool = False
+    # Optional OpenAI-compatible transcription endpoint settings
+    stt_base_url: str | None = None
+    stt_api_key_env: str | None = None
+    stt_model: str = "whisper-1"
+    extra_headers: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _apply_default_model(self) -> ProviderConfig:
+        if not self.model or not self.model.strip():
+            self.model = DEFAULT_PROVIDER_MODELS.get(self.provider, "gemini-3.5-flash-lite")
+        return self
 
 
 class SafetyConfig(BaseModel):
-    """Execution guardrails and confirmation behavior."""
+    """Execution guardrails, circuit breakers, audit logging, and confirmation behavior."""
 
     mode: Literal["standard", "permissive", "dry-run"] = "standard"
     allow_close_window: bool = True
+    confirm_destructive: bool = True
+    confirm_tools: list[str] = Field(default_factory=list)
+    confirm_timeout_seconds: float = 30.0
+    max_steps: int = 15
+    max_consecutive_errors: int = 3
     notify_on_action: bool = False
+    osd_feedback: bool = True
+    audit_log: bool = True
+    audit_log_path: Path = Field(default_factory=default_audit_log_path)
+
+
+class MemoryConfig(BaseModel):
+    """Short-term cross-app session memory configuration."""
+
+    enabled: bool = True
+    max_turns: int = 6
 
 
 class OmadiveConfig(BaseModel):
@@ -85,23 +143,49 @@ class OmadiveConfig(BaseModel):
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
 
-    def resolve_api_key(self) -> str | None:
+    def resolve_api_key(self, *, provider_override: str | None = None) -> str | None:
         """Resolve the API key for the active provider from environment variables."""
-        if self.provider.provider == "ollama":
-            return None
-        candidates = [self.provider.api_key_env]
-        if self.provider.provider == "gemini":
+        prov = (provider_override or self.provider.provider).lower()
+        use_custom_env = provider_override is None or provider_override.lower() == self.provider.provider.lower()
+        if prov == "ollama":
+            return os.environ.get(self.provider.api_key_env).strip() if (
+                use_custom_env and self.provider.api_key_env and os.environ.get(self.provider.api_key_env)
+            ) else None
+        candidates: list[str] = []
+        if use_custom_env and self.provider.api_key_env:
+            candidates.append(self.provider.api_key_env)
+        if prov == "omarchy":
+            candidates.extend(["OMARCHY_MODELS_API_KEY", "OMADIVE_OMARCHY_API_KEY"])
+        elif prov == "gemini":
             candidates.extend(["GEMINI_API_KEY", "GOOGLE_API_KEY"])
-        elif self.provider.provider == "openai":
+        elif prov == "openai":
             candidates.append("OPENAI_API_KEY")
-        elif self.provider.provider == "anthropic":
+        elif prov == "anthropic":
             candidates.append("ANTHROPIC_API_KEY")
+        elif prov == "openrouter":
+            candidates.append("OPENROUTER_API_KEY")
         for env_name in candidates:
             value = os.environ.get(env_name)
             if value:
                 return value.strip()
+        if prov == "omarchy":
+            xdg = os.environ.get("XDG_CONFIG_HOME")
+            cfg_root = Path(xdg) if xdg else Path.home() / ".config"
+            key_file = cfg_root / "omarchy" / "agent-local" / "key"
+            if key_file.is_file():
+                try:
+                    raw = key_file.read_text(encoding="utf-8").strip()
+                    if raw:
+                        return raw
+                except OSError:
+                    pass
         return None
+
+
+def _parse_bool_env(raw: str) -> bool:
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _load_dotenv(path: Path) -> None:
@@ -131,20 +215,42 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
             data = tomllib.load(f)
 
     cfg = OmadiveConfig.model_validate(data)
+    model_explicit = bool((data.get("provider") or {}).get("model"))
 
     # Environment overrides
     if env_provider := os.environ.get("OMADIVE_PROVIDER"):
-        cfg.provider.provider = env_provider.strip().lower()  # type: ignore[assignment]
+        prov = env_provider.strip().lower()
+        cfg.provider.provider = prov  # type: ignore[assignment]
+        if not model_explicit and not os.environ.get("OMADIVE_MODEL"):
+            cfg.provider.model = DEFAULT_PROVIDER_MODELS.get(prov, cfg.provider.model)
     if env_model := os.environ.get("OMADIVE_MODEL"):
         cfg.provider.model = env_model.strip()
     if env_stt := os.environ.get("OMADIVE_STT_PROVIDER"):
         cfg.provider.stt_provider = env_stt.strip().lower()  # type: ignore[assignment]
     if env_base_url := os.environ.get("OMADIVE_BASE_URL"):
         cfg.provider.base_url = env_base_url.strip()
+    if env_whisper_bin := os.environ.get("OMADIVE_WHISPER_BIN"):
+        cfg.provider.whisper_bin = env_whisper_bin.strip()
+    if env_whisper_model := os.environ.get("OMADIVE_WHISPER_MODEL"):
+        cfg.provider.whisper_model = env_whisper_model.strip()
+    if env_whisper_lang := os.environ.get("OMADIVE_WHISPER_LANGUAGE"):
+        cfg.provider.whisper_language = env_whisper_lang.strip()
+    if env_whisper_prompt := os.environ.get("OMADIVE_WHISPER_PROMPT"):
+        cfg.provider.whisper_prompt = env_whisper_prompt.strip()
+    if env_whisper_no_gpu := os.environ.get("OMADIVE_WHISPER_NO_GPU"):
+        cfg.provider.whisper_no_gpu = _parse_bool_env(env_whisper_no_gpu)
     if env_lang := os.environ.get("OMADIVE_LANGUAGE"):
         cfg.language = env_lang.strip()
     if env_safety := os.environ.get("OMADIVE_SAFETY_MODE"):
         cfg.safety.mode = env_safety.strip().lower()  # type: ignore[assignment]
+    if env_confirm := os.environ.get("OMADIVE_CONFIRM_DESTRUCTIVE"):
+        cfg.safety.confirm_destructive = _parse_bool_env(env_confirm)
+    if env_osd := os.environ.get("OMADIVE_OSD_FEEDBACK"):
+        cfg.safety.osd_feedback = _parse_bool_env(env_osd)
+    if env_audit := os.environ.get("OMADIVE_AUDIT_LOG"):
+        cfg.safety.audit_log = _parse_bool_env(env_audit)
+    if env_mem := os.environ.get("OMADIVE_MEMORY_TURNS"):
+        cfg.memory.max_turns = max(0, int(env_mem.strip()))
     if env_sock := os.environ.get("OMADIVE_SOCKET"):
         cfg.socket_path = Path(env_sock.strip())
     if env_mode := os.environ.get("OMADIVE_MODE"):

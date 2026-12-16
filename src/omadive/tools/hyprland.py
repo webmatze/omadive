@@ -4,20 +4,77 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shlex
 import shutil
 from typing import Any
 
 from omadive.tools.registry import ToolRegistry, ToolRisk, run_subprocess
 
+_SHELL_META_RE = re.compile(r"[;&|`$<>()\n\r]")
+_SAFE_EXEC_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
+_BLOCKED_APP_EXECUTABLES: frozenset[str] = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "dash",
+        "ksh",
+        "csh",
+        "tcsh",
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "node",
+        "bun",
+        "php",
+        "env",
+        "xargs",
+        "eval",
+        "exec",
+        "sudo",
+        "doas",
+        "pkexec",
+        "su",
+        "omadive",
+        "hyprctl",
+        "omarchy",
+        "kill",
+        "pkill",
+        "killall",
+        "rm",
+        "dd",
+        "mkfs",
+        "curl",
+        "wget",
+        "nc",
+        "ncat",
+        "socat",
+        "systemd-run",
+        "setsid",
+        "nohup",
+        "poweroff",
+        "reboot",
+        "shutdown",
+        "halt",
+        "systemctl",
+    }
+)
+
 # Friendly aliases for common voice requests on Omarchy / Linux desktops.
 APP_ALIASES: dict[str, list[str]] = {
     "terminal": ["xdg-terminal-exec", "ghostty", "alacritty", "kitty", "foot", "wezterm"],
     "browser": ["omarchy-launch-browser", "chromium", "google-chrome-stable", "firefox", "brave", "zen-browser"],
+    "chrome": ["google-chrome-stable", "chromium"],
+    "google chrome": ["google-chrome-stable", "chromium"],
     "files": ["nautilus", "thunar", "dolphin", "pcmanfm", "yazi"],
     "file manager": ["nautilus", "thunar", "dolphin", "pcmanfm"],
     "dateimanager": ["nautilus", "thunar", "dolphin", "pcmanfm"],
     "editor": ["nvim", "code", "zed", "cursor", "gedit"],
+    "vs code": ["code"],
+    "vscode": ["code"],
     "calculator": ["omacalc", "gnome-calculator", "qalculate-gtk", "kcalc"],
     "rechner": ["omacalc", "gnome-calculator", "qalculate-gtk", "kcalc"],
     "taschenrechner": ["omacalc", "gnome-calculator", "qalculate-gtk", "kcalc"],
@@ -141,10 +198,29 @@ def _resolve_app_command(app: str) -> str:
         for candidate in APP_ALIASES[lower]:
             if shutil.which(candidate):
                 return candidate
-    parts = shlex.split(raw)
-    if parts and shutil.which(parts[0]):
-        return raw
-    return raw
+        return APP_ALIASES[lower][0]
+    if _SHELL_META_RE.search(raw):
+        raise ValueError(
+            "Refused to launch application containing shell metacharacters. "
+            "Pass a single application name (e.g. 'firefox', 'obsidian', 'terminal')."
+        )
+    try:
+        parts = shlex.split(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid application name: {exc}") from exc
+    if len(parts) != 1:
+        raise ValueError(
+            "open_app only accepts a single application name (no shell commands or arguments)."
+        )
+    executable = parts[0]
+    if not _SAFE_EXEC_NAME_RE.match(executable):
+        raise ValueError(
+            f"Refused to launch unsafe application identifier '{executable}'. "
+            "Pass a plain executable name without paths or special characters."
+        )
+    if executable.lower() in _BLOCKED_APP_EXECUTABLES:
+        raise ValueError(f"Refused to launch blocked system/shell executable '{executable}' via open_app.")
+    return executable
 
 
 async def get_desktop_state() -> dict[str, Any]:
@@ -512,13 +588,14 @@ def register_hyprland_tools(registry: ToolRegistry) -> None:
     registry.register(
         name="open_app",
         description=(
-            "Launch an application or command on Hyprland (e.g., 'browser', 'terminal', 'files', "
-            "'firefox', 'alacritty', 'spotify', 'code'). Optionally launch it directly on a specific workspace."
+            "Launch a desktop application on Hyprland by friendly alias or single executable name "
+            "(e.g., 'browser', 'terminal', 'files', 'firefox', 'alacritty', 'spotify', 'code'). "
+            "Arguments and shell commands are not permitted."
         ),
         parameters={
             "type": "object",
             "properties": {
-                "app": {"type": "string", "description": "Application name, friendly alias, or executable command."},
+                "app": {"type": "string", "description": "Friendly app alias or single executable name (no arguments)."},
                 "workspace": {"type": "integer", "description": "Optional target workspace ID to launch the app on."},
                 "follow": {
                     "type": "boolean",

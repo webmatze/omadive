@@ -61,33 +61,48 @@ async def run_subprocess(
     *,
     input_bytes: bytes | None = None,
     timeout: float = 10.0,
+    capture_output: bool = True,
 ) -> tuple[int, str, str]:
-    """Run an external command asynchronously and return (returncode, stdout, stderr)."""
+    """Run an external command asynchronously and return (returncode, stdout, stderr).
+
+    Set ``capture_output=False`` when invoking wrappers that spawn detached background
+    daemons so inherited stdout/stderr pipes cannot block ``communicate()`` until timeout.
+    """
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdin=asyncio.subprocess.PIPE if input_bytes is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL,
         )
     except FileNotFoundError:
         return 127, "", f"Command not found: {cmd[0]}"
 
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(input=input_bytes),
-            timeout=timeout,
-        )
+        if capture_output:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(input=input_bytes),
+                timeout=timeout,
+            )
+            return (
+                proc.returncode if proc.returncode is not None else 1,
+                stdout_b.decode("utf-8", errors="replace").strip(),
+                stderr_b.decode("utf-8", errors="replace").strip(),
+            )
+        if input_bytes is not None and proc.stdin is not None:
+            proc.stdin.write(input_bytes)
+            await proc.stdin.drain()
+            proc.stdin.close()
+        rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
+        return rc, "", ""
+    except asyncio.CancelledError:
+        proc.kill()
+        await proc.wait()
+        raise
     except TimeoutError:
         proc.kill()
         await proc.wait()
         return 124, "", f"Command timed out after {timeout}s: {' '.join(cmd)}"
-
-    return (
-        proc.returncode if proc.returncode is not None else 1,
-        stdout_b.decode("utf-8", errors="replace").strip(),
-        stderr_b.decode("utf-8", errors="replace").strip(),
-    )
 
 
 class ToolRegistry:

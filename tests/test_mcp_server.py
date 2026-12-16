@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
 from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
+from omadive.audit import AuditLogger, read_audit_history
 from omadive.mcp_server import create_mcp_http_app, create_mcp_server
 from omadive.tools import create_default_registry
 from omadive.tools import hyprland as hypr_mod
@@ -22,7 +24,10 @@ def test_mcp_http_app_builds_cleanly() -> None:
 
 
 @pytest.mark.asyncio
-async def test_mcp_server_end_to_end_tools_and_resources(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_mcp_server_end_to_end_tools_and_resources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     dispatched: list[list[str]] = []
 
     async def fake_run(cmd: list[str], **_kwargs: Any) -> tuple[int, str, str]:
@@ -42,8 +47,14 @@ async def test_mcp_server_end_to_end_tools_and_resources(monkeypatch: pytest.Mon
 
     monkeypatch.setattr(hypr_mod, "run_subprocess", fake_run)
 
+    audit_path = tmp_path / "mcp_history.jsonl"
+    audit_logger = AuditLogger(audit_path, enabled=True)
     registry = create_default_registry()
-    server = create_mcp_server(registry)
+    server = create_mcp_server(
+        registry,
+        blocked_tools={"type_text"},
+        audit_logger=audit_logger,
+    )
 
     async with create_client_server_memory_streams() as (client_streams, server_streams):
         client_read, client_write = client_streams
@@ -64,14 +75,34 @@ async def test_mcp_server_end_to_end_tools_and_resources(monkeypatch: pytest.Mon
                 assert "move_window_to_workspace" in tool_names
                 assert "resize_window" in tool_names
 
-                # 2. Tool invocation executes through ToolRegistry
+                # 2. Tool invocation executes through ToolRegistry and is audited
                 call_res = await session.call_tool("switch_workspace", {"target": "4"})
                 assert not call_res.is_error
                 assert call_res.structured_content is not None
                 assert call_res.structured_content["ok"] is True
                 assert ["hyprctl", "dispatch", 'hl.dsp.focus({ workspace = "4" })'] in dispatched
 
-                # 3. Resources list & live read work over MCP
+                # 3. Destructive tools and confirm_tools are blocked over MCP by default
+                dest_res = await session.call_tool("close_window", {})
+                assert dest_res.is_error
+                assert dest_res.structured_content is not None
+                assert "blocked" in dest_res.structured_content["error"].lower()
+
+                blocked_res = await session.call_tool("type_text", {"text": "super-secret-password"})
+                assert blocked_res.is_error
+                assert blocked_res.structured_content is not None
+                assert "confirm_tools" in blocked_res.structured_content["error"]
+
+                entries = read_audit_history(audit_path, limit=10)
+                assert len(entries) == 3
+                assert entries[0]["source"] == "mcp"
+                assert entries[0]["actions"][0]["tool"] == "switch_workspace"
+                assert entries[1]["ok"] is False
+                # Sensitive input arguments must be redacted in audit history
+                assert "super-secret-password" not in entries[2]["command"]
+                assert "<redacted:" in entries[2]["command"]
+
+                # 4. Resources list & live read work over MCP
                 resources_res = await session.list_resources()
                 uris = {str(r.uri) for r in resources_res.resources}
                 assert "omadive://state/desktop" in uris

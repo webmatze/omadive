@@ -16,6 +16,7 @@ class ToolCall:
     id: str
     name: str
     arguments: dict[str, Any] = field(default_factory=dict)
+    parse_error: str | None = None
 
 
 @dataclass(slots=True)
