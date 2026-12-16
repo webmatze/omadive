@@ -14,7 +14,7 @@ class AuditLogger:
     """Append-only JSONL audit log recording every Omadive command and action outcome."""
 
     def __init__(self, path: Path, *, enabled: bool = True) -> None:
-        self.path = path
+        self.path = path.expanduser()
         self.enabled = enabled
 
     def record(
@@ -56,11 +56,13 @@ class AuditLogger:
             "duration_ms": duration_ms,
         }
         try:
+            parent_existed = self.path.parent.exists()
             self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            try:
-                os.chmod(self.path.parent, 0o700)
-            except OSError:
-                pass
+            if not parent_existed:
+                try:
+                    os.chmod(self.path.parent, 0o700)
+                except OSError:
+                    pass
             fd = os.open(str(self.path), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -76,6 +78,7 @@ class AuditLogger:
 
 def read_audit_history(path: Path, *, limit: int = 20) -> list[dict[str, Any]]:
     """Read up to the last `limit` structured entries from the audit log."""
+    path = path.expanduser()
     if not path.is_file() or limit <= 0:
         return []
     entries: list[dict[str, Any]] = []

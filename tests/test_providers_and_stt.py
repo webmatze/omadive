@@ -365,3 +365,29 @@ def test_config_provider_default_model_and_api_key_isolation(tmp_path: Path, mon
     )
     assert anth_cfg.resolve_api_key() == "sk-ant-secret"
     assert anth_cfg.resolve_api_key(provider_override="openai") is None
+
+    # Custom stt_base_url (e.g. Groq / LAN server) must NOT receive OPENAI_API_KEY
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-openai-secret")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk-groq-secret")
+    groq_cfg = OmadiveConfig(
+        provider=ProviderConfig(
+            provider="ollama",
+            stt_provider="openai-whisper",
+            stt_base_url="https://api.groq.com/openai/v1",
+        )
+    )
+    stt_no_key = create_stt_provider(groq_cfg)
+    assert isinstance(stt_no_key, OpenAIWhisperSTTProvider)
+    assert stt_no_key.api_key is None
+
+    groq_cfg_with_env = OmadiveConfig(
+        provider=ProviderConfig(
+            provider="ollama",
+            stt_provider="openai-whisper",
+            stt_base_url="https://api.groq.com/openai/v1",
+            stt_api_key_env="GROQ_API_KEY",
+        )
+    )
+    stt_groq = create_stt_provider(groq_cfg_with_env)
+    assert isinstance(stt_groq, OpenAIWhisperSTTProvider)
+    assert stt_groq.api_key == "gsk-groq-secret"

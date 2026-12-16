@@ -54,12 +54,17 @@ def _spawn_background_daemon(config: OmadiveConfig) -> None:
 
 async def _terminal_confirm(req: ConfirmationRequest) -> bool:
     """Interactive terminal approval prompt for destructive commands in standalone CLI mode."""
-    if not sys.stdin.isatty():
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
         return False
     args_str = json.dumps(req.arguments, ensure_ascii=False) if req.arguments else "{}"
     prompt = f"\n[Safety Gate] Confirm {req.tool}({args_str})? [y/N]: "
+
+    def _ask() -> str:
+        print(prompt, file=sys.stderr, end="", flush=True)
+        return input()
+
     try:
-        answer = await asyncio.to_thread(input, prompt)
+        answer = await asyncio.to_thread(_ask)
     except (EOFError, KeyboardInterrupt):
         return False
     return answer.strip().lower() in {"y", "yes"}

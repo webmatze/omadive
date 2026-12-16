@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from typing import Any
@@ -218,8 +219,14 @@ def create_stt_provider(
         )
 
     if stt_name == "openai-whisper":
-        api_key = config.resolve_api_key(provider_override="openai")
-        base_url = config.provider.stt_base_url or "https://api.openai.com/v1"
+        base_url = (config.provider.stt_base_url or "https://api.openai.com/v1").rstrip("/")
+        if config.provider.stt_api_key_env:
+            raw_key = os.environ.get(config.provider.stt_api_key_env)
+            api_key = raw_key.strip() if raw_key else None
+        elif base_url.startswith("https://api.openai.com"):
+            api_key = config.resolve_api_key(provider_override="openai")
+        else:
+            api_key = None
         return OpenAIWhisperSTTProvider(
             api_key=api_key,
             base_url=base_url,

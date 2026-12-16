@@ -118,7 +118,7 @@ class ScriptedProvider(LLMProvider):
 
 @pytest.mark.asyncio
 async def test_agent_session_memory_and_audit_log(tmp_path: Path) -> None:
-    audit_path = tmp_path / "history.jsonl"
+    audit_path = tmp_path / "omadive_state" / "history.jsonl"
     reg = ToolRegistry()
 
     async def fake_state() -> dict[str, Any]:
@@ -152,13 +152,22 @@ async def test_agent_session_memory_and_audit_log(tmp_path: Path) -> None:
     assert "Recent session history" in provider.seen_prompts[-1]
     assert "Open Firefox" in provider.seen_prompts[-1]
 
-    # Audit log must contain both turns and enforce 0600 permissions
+    # Audit log must contain both turns and enforce 0600 permissions (and 0700 on newly created dir)
     history = read_audit_history(audit_path, limit=10)
     assert len(history) == 2
     assert history[0]["command"] == "Open Firefox"
     assert history[0]["actions"][0]["tool"] == "open_app"
     assert (audit_path.stat().st_mode & 0o777) == 0o600
     assert (audit_path.parent.stat().st_mode & 0o777) == 0o700
+
+    # Existing custom directory permissions must NOT be clobbered
+    custom_dir = tmp_path / "shared_dir"
+    custom_dir.mkdir(mode=0o755)
+    custom_dir.chmod(0o755)
+    custom_audit = AuditLogger(custom_dir / "custom.jsonl", enabled=True)
+    custom_audit.record(source="text", provider="ollama", model="qwen", command="hi", actions=[])
+    assert (custom_dir.stat().st_mode & 0o777) == 0o755
+    assert ((custom_dir / "custom.jsonl").stat().st_mode & 0o777) == 0o600
 
 
 @pytest.mark.asyncio

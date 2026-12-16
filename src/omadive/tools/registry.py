@@ -95,6 +95,10 @@ async def run_subprocess(
             proc.stdin.close()
         rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
         return rc, "", ""
+    except asyncio.CancelledError:
+        proc.kill()
+        await proc.wait()
+        raise
     except TimeoutError:
         proc.kill()
         await proc.wait()

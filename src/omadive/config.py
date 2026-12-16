@@ -101,6 +101,7 @@ class ProviderConfig(BaseModel):
     whisper_no_gpu: bool = False
     # Optional OpenAI-compatible transcription endpoint settings
     stt_base_url: str | None = None
+    stt_api_key_env: str | None = None
     stt_model: str = "whisper-1"
     extra_headers: dict[str, str] = Field(default_factory=dict)
 

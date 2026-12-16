@@ -55,6 +55,11 @@ _BLOCKED_APP_EXECUTABLES: frozenset[str] = frozenset(
         "systemd-run",
         "setsid",
         "nohup",
+        "poweroff",
+        "reboot",
+        "shutdown",
+        "halt",
+        "systemctl",
     }
 )
 
@@ -62,10 +67,14 @@ _BLOCKED_APP_EXECUTABLES: frozenset[str] = frozenset(
 APP_ALIASES: dict[str, list[str]] = {
     "terminal": ["xdg-terminal-exec", "ghostty", "alacritty", "kitty", "foot", "wezterm"],
     "browser": ["omarchy-launch-browser", "chromium", "google-chrome-stable", "firefox", "brave", "zen-browser"],
+    "chrome": ["google-chrome-stable", "chromium"],
+    "google chrome": ["google-chrome-stable", "chromium"],
     "files": ["nautilus", "thunar", "dolphin", "pcmanfm", "yazi"],
     "file manager": ["nautilus", "thunar", "dolphin", "pcmanfm"],
     "dateimanager": ["nautilus", "thunar", "dolphin", "pcmanfm"],
     "editor": ["nvim", "code", "zed", "cursor", "gedit"],
+    "vs code": ["code"],
+    "vscode": ["code"],
     "calculator": ["omacalc", "gnome-calculator", "qalculate-gtk", "kcalc"],
     "rechner": ["omacalc", "gnome-calculator", "qalculate-gtk", "kcalc"],
     "taschenrechner": ["omacalc", "gnome-calculator", "qalculate-gtk", "kcalc"],
@@ -579,13 +588,14 @@ def register_hyprland_tools(registry: ToolRegistry) -> None:
     registry.register(
         name="open_app",
         description=(
-            "Launch an application or command on Hyprland (e.g., 'browser', 'terminal', 'files', "
-            "'firefox', 'alacritty', 'spotify', 'code'). Optionally launch it directly on a specific workspace."
+            "Launch a desktop application on Hyprland by friendly alias or single executable name "
+            "(e.g., 'browser', 'terminal', 'files', 'firefox', 'alacritty', 'spotify', 'code'). "
+            "Arguments and shell commands are not permitted."
         ),
         parameters={
             "type": "object",
             "properties": {
-                "app": {"type": "string", "description": "Application name, friendly alias, or executable command."},
+                "app": {"type": "string", "description": "Friendly app alias or single executable name (no arguments)."},
                 "workspace": {"type": "integer", "description": "Optional target workspace ID to launch the app on."},
                 "follow": {
                     "type": "boolean",

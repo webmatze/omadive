@@ -147,6 +147,8 @@ async def test_hyprland_tools_with_mocked_hyprctl(monkeypatch: pytest.MonkeyPatc
         "omadive confirm",
         "firefox; rm -rf /",
         "/usr/bin/bash",
+        "poweroff",
+        "reboot",
     ]:
         bad_open = await reg.execute("open_app", {"app": unsafe_cmd})
         assert not bad_open.ok, f"Expected open_app({unsafe_cmd!r}) to be rejected"
