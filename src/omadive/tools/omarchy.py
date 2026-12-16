@@ -97,11 +97,17 @@ async def toggle_fullscreen_desktop(state: str = "toggle") -> dict[str, Any]:
 async def toggle_bar(state: str = "toggle") -> dict[str, Any]:
     """Show, hide, or toggle the Omarchy top bar."""
     norm = state.strip().lower()
-    if norm not in {"toggle", "on", "off"}:
-        raise ValueError("state must be one of: toggle, on, off")
-    # Note: in Omarchy CLI `omarchy toggle bar on` hides the bar, `off` shows it; pass through cleanly
-    output = await _run_omarchy(["toggle", "bar", norm])
-    return {"feature": "bar", "state": norm, "output": output}
+    # In Omarchy CLI `omarchy toggle bar on` hides the bar and `off` shows it.
+    cli_map = {
+        "toggle": "toggle",
+        "show": "off",
+        "hide": "on",
+    }
+    cli_arg = cli_map.get(norm)
+    if not cli_arg:
+        raise ValueError("state must be one of: toggle, show, hide")
+    output = await _run_omarchy(["toggle", "bar", cli_arg])
+    return {"feature": "bar", "state": norm, "cli_arg": cli_arg, "output": output}
 
 
 async def toggle_window_gaps() -> dict[str, Any]:
@@ -306,11 +312,11 @@ def register_omarchy_tools(registry: ToolRegistry) -> None:
     )
     registry.register(
         name="toggle_bar",
-        description="Toggle visibility of the Omarchy top status bar.",
+        description="Show, hide, or toggle visibility of the Omarchy top status bar.",
         parameters={
             "type": "object",
             "properties": {
-                "state": {"type": "string", "enum": ["toggle", "on", "off"]},
+                "state": {"type": "string", "enum": ["toggle", "show", "hide"]},
             },
         },
         handler=toggle_bar,

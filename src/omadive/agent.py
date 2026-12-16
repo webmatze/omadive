@@ -350,61 +350,68 @@ class DesktopAgent:
                         )
                     )
 
-                needs_confirm, reason = self._needs_confirmation(tc.name, dry_run=dry_run)
-                if needs_confirm:
-                    if self.on_confirm is None:
-                        result = ToolResult(
-                            ok=False,
-                            tool=tc.name,
-                            error=(
-                                f"Tool '{tc.name}' requires local confirmation, but no confirmation handler is active. "
-                                "Run via daemon/interactive CLI or set safety.confirm_destructive = false."
-                            ),
-                        )
-                    else:
-                        spec = self.registry.get(tc.name)
-                        req = ConfirmationRequest(
-                            id=uuid.uuid4().hex[:8],
-                            tool=tc.name,
-                            arguments=dict(tc.arguments),
-                            risk=spec.risk.value if spec else "action",
-                            reason=reason,
-                            timeout_seconds=self.config.safety.confirm_timeout_seconds,
-                        )
-                        await self._emit(
-                            AgentEvent(
-                                state="confirming",
-                                detail=f"Confirm {tc.name}?",
-                                tool=tc.name,
-                            )
-                        )
-                        approved = await self.on_confirm(req)
-                        if approved:
-                            await self._emit(
-                                AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
-                            )
-                            result = await self.registry.execute(
-                                tc.name,
-                                tc.arguments,
-                                dry_run=dry_run,
-                                allow_destructive=allow_destructive,
-                            )
-                        else:
+                if tc.parse_error:
+                    result = ToolResult(
+                        ok=False,
+                        tool=tc.name,
+                        error=f"Refused to execute '{tc.name}' due to malformed arguments: {tc.parse_error}",
+                    )
+                else:
+                    needs_confirm, reason = self._needs_confirmation(tc.name, dry_run=dry_run)
+                    if needs_confirm:
+                        if self.on_confirm is None:
                             result = ToolResult(
                                 ok=False,
                                 tool=tc.name,
-                                error=f"Action '{tc.name}' was rejected or timed out at local confirmation gate.",
+                                error=(
+                                    f"Tool '{tc.name}' requires local confirmation, but no confirmation handler is active. "
+                                    "Run via daemon/interactive CLI or set safety.confirm_destructive = false."
+                                ),
                             )
-                else:
-                    await self._emit(
-                        AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
-                    )
-                    result = await self.registry.execute(
-                        tc.name,
-                        tc.arguments,
-                        dry_run=dry_run,
-                        allow_destructive=allow_destructive,
-                    )
+                        else:
+                            spec = self.registry.get(tc.name)
+                            req = ConfirmationRequest(
+                                id=uuid.uuid4().hex[:8],
+                                tool=tc.name,
+                                arguments=dict(tc.arguments),
+                                risk=spec.risk.value if spec else "action",
+                                reason=reason,
+                                timeout_seconds=self.config.safety.confirm_timeout_seconds,
+                            )
+                            await self._emit(
+                                AgentEvent(
+                                    state="confirming",
+                                    detail=f"Confirm {tc.name}?",
+                                    tool=tc.name,
+                                )
+                            )
+                            approved = await self.on_confirm(req)
+                            if approved:
+                                await self._emit(
+                                    AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
+                                )
+                                result = await self.registry.execute(
+                                    tc.name,
+                                    tc.arguments,
+                                    dry_run=dry_run,
+                                    allow_destructive=allow_destructive,
+                                )
+                            else:
+                                result = ToolResult(
+                                    ok=False,
+                                    tool=tc.name,
+                                    error=f"Action '{tc.name}' was rejected or timed out at local confirmation gate.",
+                                )
+                    else:
+                        await self._emit(
+                            AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
+                        )
+                        result = await self.registry.execute(
+                            tc.name,
+                            tc.arguments,
+                            dry_run=dry_run,
+                            allow_destructive=allow_destructive,
+                        )
 
                 total_steps += 1
                 payload = result.to_dict()

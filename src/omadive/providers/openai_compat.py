@@ -67,19 +67,23 @@ def messages_to_openai_messages(system_prompt: str, messages: list[Message]) -> 
     return out
 
 
-def _parse_tool_arguments(raw_args: Any) -> dict[str, Any]:
+def _parse_tool_arguments(raw_args: Any) -> tuple[dict[str, Any], str | None]:
+    if raw_args is None:
+        return {}, None
     if isinstance(raw_args, dict):
-        return dict(raw_args)
+        return dict(raw_args), None
     if isinstance(raw_args, str):
         text = raw_args.strip()
         if not text:
-            return {}
+            return {}, None
         try:
             parsed = json.loads(text)
-            return parsed if isinstance(parsed, dict) else {"value": parsed}
-        except json.JSONDecodeError:
-            return {}
-    return {}
+        except json.JSONDecodeError as exc:
+            return {}, f"Invalid JSON tool arguments: {exc}"
+        if not isinstance(parsed, dict):
+            return {}, f"Expected JSON object for tool arguments, got {type(parsed).__name__}."
+        return parsed, None
+    return {}, f"Unsupported tool arguments type: {type(raw_args).__name__}."
 
 
 class OpenAICompatibleProvider(LLMProvider):
@@ -144,9 +148,16 @@ class OpenAICompatibleProvider(LLMProvider):
             timeout=self.timeout_seconds,
         )
 
+        if err_obj := data.get("error"):
+            if isinstance(err_obj, dict):
+                err_msg = err_obj.get("message") or json.dumps(err_obj, ensure_ascii=False)
+            else:
+                err_msg = str(err_obj)
+            raise RuntimeError(f"Provider '{self.name}' returned error: {err_msg}")
+
         choices = data.get("choices") or []
         if not choices:
-            return ProviderTurn(text="")
+            raise RuntimeError(f"Provider '{self.name}' returned no choices in response.")
 
         message = choices[0].get("message") or {}
         content = message.get("content")
@@ -166,7 +177,7 @@ class OpenAICompatibleProvider(LLMProvider):
             if not fn_name:
                 continue
             call_id = str(raw_tc.get("id") or f"call_{idx}_{fn_name}")
-            args = _parse_tool_arguments(fn.get("arguments"))
-            tool_calls.append(ToolCall(id=call_id, name=fn_name, arguments=args))
+            args, parse_err = _parse_tool_arguments(fn.get("arguments"))
+            tool_calls.append(ToolCall(id=call_id, name=fn_name, arguments=args, parse_error=parse_err))
 
         return ProviderTurn(text=text, tool_calls=tool_calls, raw_content=message)

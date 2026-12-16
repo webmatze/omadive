@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,9 +56,18 @@ class AuditLogger:
             "duration_ms": duration_ms,
         }
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
+            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            try:
+                os.chmod(self.path.parent, 0o700)
+            except OSError:
+                pass
+            fd = os.open(str(self.path), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
         except OSError:
             # Never crash desktop control if state directory is read-only
             return None

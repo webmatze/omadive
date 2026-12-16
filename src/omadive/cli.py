@@ -16,7 +16,7 @@ from typing import Any
 from omadive import __version__
 from omadive.agent import ConfirmationRequest, DesktopAgent
 from omadive.audio.capture import stream_pipewire_utterances
-from omadive.audit import read_audit_history
+from omadive.audit import AuditLogger, read_audit_history
 from omadive.config import OmadiveConfig, load_config
 from omadive.daemon import OmadiveDaemon, send_daemon_command, watch_daemon_status
 from omadive.doctor import doctor_to_json, format_doctor_report, run_doctor
@@ -395,6 +395,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--host", default="127.0.0.1", help="HTTP bind host (for --transport http)")
     p_mcp.add_argument("--port", type=int, default=8765, help="HTTP port (for --transport http)")
     p_mcp.add_argument("--path", default="/mcp", help="HTTP endpoint path (default: /mcp)")
+    p_mcp.add_argument(
+        "--allow-destructive",
+        action="store_true",
+        help="Allow destructive tools (e.g. close_window) over MCP without local confirmation",
+    )
 
     sub.add_parser("tools", help="List all registered desktop tools")
     sub.add_parser("audio-sources", help="List available PipeWire / PulseAudio microphone input sources")
@@ -467,7 +472,8 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_listen_once(config))
     if args.command == "mcp":
         dry_run = config.safety.mode == "dry-run"
-        allow_destructive = config.safety.allow_close_window or config.safety.mode == "permissive"
+        allow_destructive = bool(args.allow_destructive) or config.safety.mode == "permissive"
+        audit_logger = AuditLogger(config.safety.audit_log_path, enabled=config.safety.audit_log)
         if args.transport == "http":
             asyncio.run(
                 run_mcp_http(
@@ -476,6 +482,7 @@ def main(argv: list[str] | None = None) -> int:
                     path=args.path,
                     dry_run=dry_run,
                     allow_destructive=allow_destructive,
+                    audit_logger=audit_logger,
                 )
             )
         else:
@@ -483,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_mcp_stdio(
                     dry_run=dry_run,
                     allow_destructive=allow_destructive,
+                    audit_logger=audit_logger,
                 )
             )
         return 0

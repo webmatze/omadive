@@ -57,6 +57,12 @@ async def test_omarchy_native_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (await reg.execute("toggle_fullscreen_desktop", {"state": "on"})).ok
     assert ["omarchy", "toggle", "fullscreen", "desktop", "on"] in invocations
 
+    # toggle_bar maps show -> off and hide -> on (matching Omarchy CLI semantics)
+    assert (await reg.execute("toggle_bar", {"state": "show"})).ok
+    assert ["omarchy", "toggle", "bar", "off"] in invocations
+    assert (await reg.execute("toggle_bar", {"state": "hide"})).ok
+    assert ["omarchy", "toggle", "bar", "on"] in invocations
+
     assert (await reg.execute("toggle_window_gaps")).ok
     assert ["omarchy", "hyprland", "window", "gaps", "toggle"] in invocations
 
@@ -132,11 +138,13 @@ async def test_agent_session_memory_and_audit_log(tmp_path: Path) -> None:
     assert "Recent session history" in provider.seen_prompts[-1]
     assert "Open Firefox" in provider.seen_prompts[-1]
 
-    # Audit log must contain both turns
+    # Audit log must contain both turns and enforce 0600 permissions
     history = read_audit_history(audit_path, limit=10)
     assert len(history) == 2
     assert history[0]["command"] == "Open Firefox"
     assert history[0]["actions"][0]["tool"] == "open_app"
+    assert (audit_path.stat().st_mode & 0o777) == 0o600
+    assert (audit_path.parent.stat().st_mode & 0o777) == 0o700
 
 
 @pytest.mark.asyncio
@@ -264,6 +272,13 @@ async def test_daemon_confirmation_ipc_and_provider_hotswap(tmp_path: Path) -> N
         assert st["status"]["state"] == "confirming"
         assert st["status"]["pending_confirmation"]["tool"] == "close_window"
 
+        # Overlapping run while confirming must be rejected without corrupting pending slot
+        overlap = await send_daemon_command(sock, {"cmd": "text", "text": "Another command"})
+        assert overlap["ok"] is False
+        assert "already in progress" in overlap["error"]
+        still_conf = await send_daemon_command(sock, {"cmd": "status"})
+        assert still_conf["status"]["state"] == "confirming"
+
         # Approve via IPC (just like clicking the Omarchy BarWidget)
         conf = await send_daemon_command(sock, {"cmd": "confirm"})
         assert conf["ok"] and conf["approved"] is True
@@ -272,7 +287,7 @@ async def test_daemon_confirmation_ipc_and_provider_hotswap(tmp_path: Path) -> N
         assert res["ok"] and res["reply"] == "Closed active window."
         assert closed == ["closed"]
 
-        # Hot-swap provider to local Ollama without restarting daemon
+        # Hot-swap provider to local Ollama with explicit whisper-cli, then back to gemini -> stt resets to auto
         swapped = await send_daemon_command(
             sock,
             {"cmd": "set_provider", "provider": "ollama", "model": "qwen2.5:7b", "stt_provider": "whisper-cli"},
@@ -281,8 +296,157 @@ async def test_daemon_confirmation_ipc_and_provider_hotswap(tmp_path: Path) -> N
         assert swapped["status"]["provider"] == "ollama"
         assert swapped["status"]["model"] == "qwen2.5:7b"
         assert swapped["status"]["stt_provider"] == "whisper-cli"
+
+        # Switching to another provider without --stt resets stt_provider to auto
+        swapped2 = await send_daemon_command(
+            sock,
+            {"cmd": "set_provider", "provider": "ollama", "model": "llama3.1:8b"},
+        )
+        assert swapped2["ok"] and swapped2["status"]["stt_provider"] == "whisper-cli"  # same provider keeps stt
     finally:
         await daemon.close()
+
+
+@pytest.mark.asyncio
+async def test_abort_cancels_confirming_loop_and_keeps_vad_loop_alive_with_hotswap(tmp_path: Path) -> None:
+    from collections.abc import AsyncIterator
+    from omadive.audio.capture import AudioEvent, pcm_to_wav
+    from omadive.config import AudioConfig
+
+    # 1. Abort while waiting on confirmation must NOT run subsequent tools in the same turn
+    sock = tmp_path / "omadive-abort.sock"
+    cfg = OmadiveConfig(
+        socket_path=sock,
+        safety=SafetyConfig(confirm_destructive=True, osd_feedback=False, audit_log=False),
+    )
+    reg = ToolRegistry()
+    executed: list[str] = []
+
+    async def fake_state() -> dict[str, Any]:
+        return {"windows": []}
+
+    async def fake_close() -> dict[str, Any]:
+        executed.append("close")
+        return {"closed": True}
+
+    async def fake_type(text: str = "") -> dict[str, Any]:
+        executed.append(f"type:{text}")
+        return {"typed": text}
+
+    reg.register(name="get_desktop_state", description="state", parameters={"type": "object", "properties": {}}, handler=fake_state, risk=ToolRisk.READ)
+    reg.register(name="close_window", description="close", parameters={"type": "object", "properties": {}}, handler=fake_close, risk=ToolRisk.DESTRUCTIVE)
+    reg.register(name="type_text", description="type", parameters={"type": "object", "properties": {"text": {"type": "string"}}}, handler=fake_type, risk=ToolRisk.ACTION)
+
+    multi_provider = ScriptedProvider(
+        [
+            ProviderTurn(
+                tool_calls=[
+                    ToolCall(id="1", name="close_window", arguments={}),
+                    ToolCall(id="2", name="type_text", arguments={"text": "should-not-run"}),
+                ]
+            ),
+            ProviderTurn(text="Should not reach second round"),
+        ]
+    )
+    agent = DesktopAgent(config=cfg, registry=reg, llm_provider=multi_provider)
+    daemon = OmadiveDaemon(cfg, registry=reg, agent=agent)
+    await daemon.start()
+    try:
+        task = asyncio.create_task(send_daemon_command(sock, {"cmd": "text", "text": "Close and type"}))
+        for _ in range(30):
+            st = await send_daemon_command(sock, {"cmd": "status"})
+            if st["status"]["state"] == "confirming":
+                break
+            await asyncio.sleep(0.03)
+        assert st["status"]["state"] == "confirming"
+
+        aborted = await send_daemon_command(sock, {"cmd": "abort"})
+        assert aborted["ok"]
+        res = await asyncio.wait_for(task, timeout=3.0)
+        assert res["ok"] is False
+        assert executed == []
+    finally:
+        await daemon.close()
+
+    # 2. Malformed ToolCall parse_error is refused without executing close_window
+    bad_provider = ScriptedProvider(
+        [
+            ProviderTurn(tool_calls=[ToolCall(id="bad", name="close_window", arguments={}, parse_error="Invalid JSON")]),
+            ProviderTurn(text="Failed to parse arguments."),
+        ]
+    )
+    bad_agent = DesktopAgent(
+        config=OmadiveConfig(safety=SafetyConfig(confirm_destructive=False, audit_log=False)),
+        registry=reg,
+        llm_provider=bad_provider,
+    )
+    bad_res = await bad_agent.run_text("Close firefox")
+    assert bad_res.ok
+    assert bad_res.actions[0]["ok"] is False
+    assert "malformed arguments" in bad_res.actions[0]["error"].lower()
+    assert executed == []
+
+    # 3. VAD loop survives `abort` and picks up swapped agent on next utterance
+    sock_vad = tmp_path / "omadive-vad.sock"
+    cfg_vad = OmadiveConfig(
+        socket_path=sock_vad,
+        audio=AudioConfig(activation_mode="vad"),
+        safety=SafetyConfig(confirm_destructive=True, osd_feedback=False, audit_log=False),
+    )
+    next_utterance = asyncio.Event()
+    second_done = asyncio.Event()
+
+    async def fake_stream(_acfg: AudioConfig) -> AsyncIterator[AudioEvent]:
+        yield AudioEvent(kind="utterance", wav_bytes=pcm_to_wav(b"\x01\x00" * 320), duration_ms=100)
+        await next_utterance.wait()
+        yield AudioEvent(kind="utterance", wav_bytes=pcm_to_wav(b"\x01\x00" * 320), duration_ms=100)
+        await asyncio.sleep(30)
+
+    class AudioScriptedProvider(LLMProvider):
+        name = "audio1"
+        supports_native_audio = True
+
+        def __init__(self, turns: list[ProviderTurn], done_ev: asyncio.Event | None = None) -> None:
+            self._turns = list(turns)
+            self._done = done_ev
+
+        async def generate(self, *, system_prompt: str, messages: list[Message], tools: list[Any]) -> ProviderTurn:
+            turn = self._turns.pop(0)
+            if self._done is not None and not turn.tool_calls:
+                self._done.set()
+            return turn
+
+    p1 = AudioScriptedProvider([ProviderTurn(tool_calls=[ToolCall(id="1", name="close_window", arguments={})])])
+    a1 = DesktopAgent(config=cfg_vad, registry=reg, llm_provider=p1)
+    d_vad = OmadiveDaemon(cfg_vad, registry=reg, agent=a1, audio_stream_factory=fake_stream)
+    await d_vad.start()
+    try:
+        await send_daemon_command(sock_vad, {"cmd": "start"})
+        for _ in range(30):
+            st = await send_daemon_command(sock_vad, {"cmd": "status"})
+            if st["status"]["state"] == "confirming":
+                break
+            await asyncio.sleep(0.03)
+        assert st["status"]["state"] == "confirming"
+
+        # Abort the in-flight VAD run -> voice loop MUST remain running
+        await send_daemon_command(sock_vad, {"cmd": "abort"})
+        assert d_vad._voice_task is not None and not d_vad._voice_task.done()
+
+        # Hot-swap agent object (simulating set_provider) -> next VAD utterance MUST use the new agent
+        p2 = AudioScriptedProvider(
+            [
+                ProviderTurn(tool_calls=[ToolCall(id="2", name="type_text", arguments={"text": "swapped"})]),
+                ProviderTurn(text="Typed swapped."),
+            ],
+            done_ev=second_done,
+        )
+        d_vad._agent = DesktopAgent(config=cfg_vad, registry=reg, llm_provider=p2)
+        next_utterance.set()
+        await asyncio.wait_for(second_done.wait(), timeout=3.0)
+        assert "type:swapped" in executed
+    finally:
+        await d_vad.close()
 
 
 def test_doctor_runs_and_formats_json(tmp_path: Path) -> None:

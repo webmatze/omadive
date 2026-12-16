@@ -7,7 +7,7 @@ import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def default_config_path() -> Path:
@@ -81,7 +81,7 @@ class ProviderConfig(BaseModel):
     """AI provider selection and model settings."""
 
     provider: Literal["gemini", "openai", "anthropic", "openrouter", "ollama", "omarchy"] = "gemini"
-    model: str = "gemini-3.5-flash-lite"
+    model: str = ""
     stt_provider: Literal["auto", "native", "whisper-cli", "whisper-local", "openai-whisper"] = "auto"
     api_key_env: str | None = None
     base_url: str | None = None
@@ -103,6 +103,12 @@ class ProviderConfig(BaseModel):
     stt_base_url: str | None = None
     stt_model: str = "whisper-1"
     extra_headers: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _apply_default_model(self) -> ProviderConfig:
+        if not self.model or not self.model.strip():
+            self.model = DEFAULT_PROVIDER_MODELS.get(self.provider, "gemini-3.5-flash-lite")
+        return self
 
 
 class SafetyConfig(BaseModel):
@@ -141,12 +147,13 @@ class OmadiveConfig(BaseModel):
     def resolve_api_key(self, *, provider_override: str | None = None) -> str | None:
         """Resolve the API key for the active provider from environment variables."""
         prov = (provider_override or self.provider.provider).lower()
+        use_custom_env = provider_override is None or provider_override.lower() == self.provider.provider.lower()
         if prov == "ollama":
             return os.environ.get(self.provider.api_key_env).strip() if (
-                self.provider.api_key_env and os.environ.get(self.provider.api_key_env)
+                use_custom_env and self.provider.api_key_env and os.environ.get(self.provider.api_key_env)
             ) else None
         candidates: list[str] = []
-        if self.provider.api_key_env:
+        if use_custom_env and self.provider.api_key_env:
             candidates.append(self.provider.api_key_env)
         if prov == "omarchy":
             candidates.extend(["OMARCHY_MODELS_API_KEY", "OMADIVE_OMARCHY_API_KEY"])

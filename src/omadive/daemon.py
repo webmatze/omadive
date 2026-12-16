@@ -196,11 +196,12 @@ class OmadiveDaemon:
 
         try:
             return bool(await asyncio.wait_for(future, timeout=req.timeout_seconds))
-        except (TimeoutError, asyncio.CancelledError):
+        except TimeoutError:
             return False
         finally:
-            self._pending_confirmation = None
-            self._confirm_future = None
+            if self._confirm_future is future:
+                self._pending_confirmation = None
+                self._confirm_future = None
 
     def resolve_confirmation(
         self,
@@ -248,17 +249,22 @@ class OmadiveDaemon:
             raise ValueError(f"Unsupported provider '{provider}'. Choose from {sorted(valid)}.")
 
         prev_cfg = self.config.provider.model_copy(deep=True)
+        provider_changed = prev_cfg.provider != norm
         self.config.provider.provider = norm  # type: ignore[assignment]
         if model:
             self.config.provider.model = model.strip()
-        elif prev_cfg.provider != norm:
+        elif provider_changed:
             self.config.provider.model = DEFAULT_PROVIDER_MODELS.get(norm, self.config.provider.model)
         if stt_provider:
             self.config.provider.stt_provider = stt_provider.strip().lower()  # type: ignore[assignment]
+        elif provider_changed:
+            self.config.provider.stt_provider = "auto"
         if base_url is not None:
             self.config.provider.base_url = base_url.strip() or None
-        elif prev_cfg.provider != norm:
+        elif provider_changed:
             self.config.provider.base_url = None
+        if provider_changed:
+            self.config.provider.api_key_env = None
 
         try:
             llm = create_llm_provider(self.config)
@@ -287,15 +293,16 @@ class OmadiveDaemon:
 
     async def abort_current_action(self) -> dict[str, Any]:
         """Emergency kill-switch: immediately cancel any in-flight recording, confirmation, or tool loop."""
-        if self._confirm_future is not None and not self._confirm_future.done():
-            self._confirm_future.set_result(False)
-        self._pending_confirmation = None
-
         if self._ptt_recorder is not None:
             with contextlib.suppress(Exception):
                 await self._ptt_recorder.cancel()
             self._ptt_recorder = None
             self._ptt_forced = False
+
+        if self._confirm_future is not None and not self._confirm_future.done():
+            self._confirm_future.cancel()
+        self._pending_confirmation = None
+        self._confirm_future = None
 
         if self._active_run_task and not self._active_run_task.done():
             self._active_run_task.cancel()
@@ -336,8 +343,9 @@ class OmadiveDaemon:
         self._ptt_forced = False
 
         if self._confirm_future is not None and not self._confirm_future.done():
-            self._confirm_future.set_result(False)
+            self._confirm_future.cancel()
         self._pending_confirmation = None
+        self._confirm_future = None
 
         if self._ptt_recorder is not None:
             with contextlib.suppress(Exception):
@@ -387,6 +395,15 @@ class OmadiveDaemon:
                 "status": self.snapshot(),
             }
 
+        if self._pending_confirmation is not None or (
+            self._active_run_task is not None and not self._active_run_task.done()
+        ):
+            return {
+                "ok": False,
+                "error": "Another command or confirmation is already in progress. Confirm, reject, or abort it first.",
+                "status": self.snapshot(),
+            }
+
         if self._ptt_recorder is not None and self._ptt_recorder.is_recording:
             return {"ok": True, "recording": True, "status": self.snapshot()}
 
@@ -428,6 +445,16 @@ class OmadiveDaemon:
                 "sent": False,
                 "discard_reason": clip.discard_reason,
                 "duration_ms": clip.duration_ms,
+                "status": self.snapshot(),
+            }
+
+        if self._pending_confirmation is not None or (
+            self._active_run_task is not None and not self._active_run_task.done()
+        ):
+            return {
+                "ok": False,
+                "sent": False,
+                "error": "Another command or confirmation is already in progress. Confirm, reject, or abort it first.",
                 "status": self.snapshot(),
             }
 
@@ -482,6 +509,15 @@ class OmadiveDaemon:
             self._notify_osd(f"Error: {result.error}", icon="dialog-error")
 
     async def run_text_command(self, text: str, *, dry_run: bool | None = None) -> dict[str, Any]:
+        if self._pending_confirmation is not None or (
+            self._active_run_task is not None and not self._active_run_task.done()
+        ):
+            return {
+                "ok": False,
+                "error": "Another command or confirmation is already in progress. Confirm, reject, or abort it first.",
+                "status": self.snapshot(),
+            }
+
         try:
             agent = self._ensure_agent()
         except Exception as exc:
@@ -497,7 +533,8 @@ class OmadiveDaemon:
             self._set_state(prev_state, detail="Cancelled")
             return {"ok": False, "error": "Cancelled", "status": self.snapshot()}
         finally:
-            self._active_run_task = None
+            if self._active_run_task is task:
+                self._active_run_task = None
 
         if result.ok:
             last_act = result.actions[-1]["tool"] if result.actions else self.last_action
@@ -526,7 +563,7 @@ class OmadiveDaemon:
         }
 
     async def _voice_loop(self) -> None:
-        agent = self._ensure_agent()
+        self._ensure_agent()
         try:
             async for event in self._audio_stream_factory(self.config.audio):
                 if not self.active:
@@ -534,12 +571,20 @@ class OmadiveDaemon:
                 if event.kind == "speech_start":
                     self._set_state("speech", detail="Speech detected...")
                 elif event.kind == "utterance":
+                    agent = self._ensure_agent()
                     task = asyncio.create_task(agent.run_audio(event.wav_bytes))
                     self._active_run_task = task
                     try:
                         result = await task
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if not self.active or (current is not None and current.cancelling() > 0):
+                            raise
+                        self._set_state("listening", detail="Aborted")
+                        continue
                     finally:
-                        self._active_run_task = None
+                        if self._active_run_task is task:
+                            self._active_run_task = None
 
                     if not self.active:
                         break

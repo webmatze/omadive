@@ -299,3 +299,65 @@ def test_omarchy_provider_reads_local_agent_key_file(tmp_path: Path, monkeypatch
 
     cfg = OmadiveConfig(provider=ProviderConfig(provider="omarchy", model="auto"))
     assert cfg.resolve_api_key() == "local-omarchy-token"
+
+
+@pytest.mark.asyncio
+async def test_openai_compat_surfaces_malformed_tool_args_and_http200_errors() -> None:
+    # 1. Malformed JSON arguments must set parse_error instead of silently becoming {}
+    async def fake_bad_args(_url: str, _payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        return {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_bad",
+                                "type": "function",
+                                "function": {
+                                    "name": "close_window",
+                                    "arguments": '{"query": "firefox',
+                                },
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+
+    prov = OpenAICompatibleProvider(name="ollama", base_url="http://127.0.0.1:11434/v1", model="qwen2.5:7b", require_api_key=False, http_post=fake_bad_args)
+    turn = await prov.generate(system_prompt="test", messages=[Message(role="user", text="close")], tools=[])
+    assert len(turn.tool_calls) == 1
+    assert turn.tool_calls[0].parse_error is not None
+
+    # 2. HTTP 200 payload containing {"error": ...} must raise instead of returning NOOP
+    async def fake_openrouter_200_err(_url: str, _payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        return {"error": {"message": "No endpoints found that support tool use"}}
+
+    prov_err = OpenAICompatibleProvider(name="openrouter", base_url="https://openrouter.ai/api/v1", model="test", api_key="sk-or", http_post=fake_openrouter_200_err)
+    with pytest.raises(RuntimeError, match="No endpoints found"):
+        await prov_err.generate(system_prompt="test", messages=[Message(role="user", text="hi")], tools=[])
+
+
+def test_config_provider_default_model_and_api_key_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from omadive.config import load_config
+
+    monkeypatch.chdir(tmp_path)
+    toml_path = tmp_path / "config.toml"
+    toml_path.write_text('[provider]\nprovider = "ollama"\n', encoding="utf-8")
+    monkeypatch.delenv("OMADIVE_PROVIDER", raising=False)
+    monkeypatch.delenv("OMADIVE_MODEL", raising=False)
+
+    cfg = load_config(toml_path)
+    assert cfg.provider.provider == "ollama"
+    assert cfg.provider.model == "qwen2.5:7b"
+
+    # api_key_env must NOT leak when resolving an override provider (e.g. openai-whisper STT)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    anth_cfg = OmadiveConfig(
+        provider=ProviderConfig(provider="anthropic", api_key_env="ANTHROPIC_API_KEY", stt_provider="openai-whisper")
+    )
+    assert anth_cfg.resolve_api_key() == "sk-ant-secret"
+    assert anth_cfg.resolve_api_key(provider_override="openai") is None
