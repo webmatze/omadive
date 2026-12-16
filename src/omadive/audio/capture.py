@@ -219,10 +219,10 @@ async def stream_pipewire_utterances(config: AudioConfig) -> AsyncIterator[Audio
             detail = stderr_out.decode(errors="replace").strip()
             if "no target node available" in detail.lower():
                 raise RuntimeError(
-                    "Kein aktives Mikrofon / Audio-Eingabegerät in PipeWire gefunden "
+                    "No active microphone / audio input device found in PipeWire "
                     f"({detail}).\n"
-                    "Prüfe verfügbare Quellen mit `omadive audio-sources` oder `wpctl status` "
-                    "und setze bei Bedarf OMADIVE_PW_TARGET=<source> (oder OMADIVE_AUDIO_BACKEND=parec)."
+                    "Check available sources with `omadive audio-sources` or `wpctl status` "
+                    "and set OMADIVE_PW_TARGET=<source> (or OMADIVE_AUDIO_BACKEND=parec) if needed."
                 ) from None
             raise RuntimeError(f"{cmd[0]} exited ({rc}): {detail}") from None
     finally:
@@ -366,10 +366,10 @@ class PushToTalkRecorder:
                 detail = stderr_out.decode(errors="replace").strip()
                 if "no target node available" in detail.lower():
                     raise RuntimeError(
-                        "Kein aktives Mikrofon / Audio-Eingabegerät in PipeWire gefunden "
-                        f"({detail}). Prüfe `omadive audio-sources` oder `wpctl status`."
+                        "No active microphone / audio input device found in PipeWire "
+                        f"({detail}). Check `omadive audio-sources` or `wpctl status`."
                     )
-                raise RuntimeError(f"Audio-Aufnahme fehlgeschlagen ({proc.returncode}): {detail}")
+                raise RuntimeError(f"Audio recording failed ({proc.returncode}): {detail}")
 
         return evaluate_ptt_pcm(bytes(self._buffer), self.config)
 

@@ -36,7 +36,7 @@ class AgentRunResult:
 EventCallback = Callable[[AgentEvent], Awaitable[None]]
 
 
-def build_system_prompt(language: str = "de") -> str:
+def build_system_prompt(language: str = "en") -> str:
     return (
         "You are Omadive, a fast, precise real-time voice desktop assistant for Omarchy Linux (Hyprland / Wayland).\n"
         f"Preferred response language: {language}.\n\n"
@@ -107,7 +107,7 @@ class DesktopAgent:
                         "and no STT provider is configured."
                     ),
                 )
-            await self._emit(AgentEvent(state="thinking", detail="Transkribiere Sprache..."))
+            await self._emit(AgentEvent(state="thinking", detail="Transcribing speech..."))
             transcript = await self.stt.transcribe(
                 wav_bytes,
                 mime_type=mime_type,
@@ -139,7 +139,7 @@ class DesktopAgent:
         allow_destructive = self.config.safety.allow_close_window or self.config.safety.mode == "permissive"
 
         for _ in range(self.config.provider.max_tool_rounds):
-            await self._emit(AgentEvent(state="thinking", detail="Verarbeite Befehl..."))
+            await self._emit(AgentEvent(state="thinking", detail="Processing command..."))
             try:
                 turn = await self.llm.generate(
                     system_prompt=system_prompt,
@@ -156,7 +156,7 @@ class DesktopAgent:
                 if not is_noop and self.config.safety.notify_on_action and executed_actions:
                     await self.registry.execute(
                         "send_notification",
-                        {"title": "Omadive", "body": reply or f"{len(executed_actions)} Aktion(en) ausgeführt"},
+                        {"title": "Omadive", "body": reply or f"Executed {len(executed_actions)} action(s)"},
                     )
                 return AgentRunResult(
                     ok=True,
@@ -177,7 +177,7 @@ class DesktopAgent:
             tool_responses: list[ToolResponse] = []
             for tc in turn.tool_calls:
                 await self._emit(
-                    AgentEvent(state="executing", detail=f"Führe {tc.name} aus...", tool=tc.name)
+                    AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
                 )
                 result: ToolResult = await self.registry.execute(
                     tc.name,

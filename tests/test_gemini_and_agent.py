@@ -22,7 +22,7 @@ def test_gemini_schema_and_message_conversion() -> None:
 
     contents = messages_to_gemini_contents(
         [
-            Message(role="user", text="Mach das Fenster größer", audio_bytes=b"RIFF....", audio_mime_type="audio/wav"),
+            Message(role="user", text="Make the window larger", audio_bytes=b"RIFF....", audio_mime_type="audio/wav"),
             Message(
                 role="assistant",
                 tool_calls=[ToolCall(id="1", name="resize_window", arguments={"preset": "larger"})],
@@ -64,7 +64,7 @@ async def test_gemini_provider_generate_parses_tool_calls() -> None:
 
     turn = await provider.generate(
         system_prompt="You control Hyprland.",
-        messages=[Message(role="user", text="Geh auf Workspace 2")],
+        messages=[Message(role="user", text="Switch to workspace 2")],
         tools=reg.list_specs(),
     )
     assert captured["model"] == "gemini-2.5-flash"
@@ -104,7 +104,7 @@ async def test_agent_executes_audio_tool_loop_and_emits_events() -> None:
     provider = SequenceMockProvider(
         [
             ProviderTurn(tool_calls=[ToolCall(id="1", name="switch_workspace", arguments={"target": "3"})]),
-            ProviderTurn(text="Ich habe zu Workspace 3 gewechselt."),
+            ProviderTurn(text="Switched to workspace 3."),
         ]
     )
     events: list[AgentEvent] = []
@@ -122,7 +122,7 @@ async def test_agent_executes_audio_tool_loop_and_emits_events() -> None:
     result = await agent.run_audio(b"RIFFfakewav")
     assert result.ok
     assert not result.noop
-    assert "Workspace 3" in result.reply
+    assert "workspace 3" in result.reply.lower()
     assert executed == [("switch_workspace", {"target": "3"})]
     assert any(e.state == "executing" and e.tool == "switch_workspace" for e in events)
     assert len(provider.calls) == 2

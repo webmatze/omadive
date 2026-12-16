@@ -1,121 +1,121 @@
-# Omadive – Sprachbefehl-Beispiele
+# Omadive – Voice Command Examples
 
-Hier findest du eine Übersicht über Sprachbefehle, die du mit **Omadive** (per Push-to-Talk mit `F9` / `ALT + SPACE`, per `omadive listen-once` oder per `omadive run "..."`) direkt auf deinem Omarchy-Desktop ausführen kannst.
+Here is a collection of voice commands you can execute with **Omadive** on your Omarchy desktop (via Push-to-Talk with `F9` / `ALT + SPACE`, `omadive listen-once`, or `omadive run "..."`).
 
-Omadive versteht natürliche Formulierungen auf **Deutsch und Englisch** – du musst keine starren Befehle auswendig lernen.
+Omadive understands natural phrasing in **English, German, and other languages** supported by your configured AI provider (configure your preferred language via `OMADIVE_LANGUAGE` or `config.toml`) — there is no rigid syntax to memorize.
 
 ---
 
-## 1. Apps & Webseiten öffnen
+## 1. Launching Apps & Websites
 
-| Sprachbefehl | Was passiert |
+| Voice Command | Action |
 |---|---|
-| *„Öffne ein Terminal.“* | Startet dein Standard-Terminal (`open_app`) |
-| *„Öffne den Browser auf Workspace 2.“* | Wechselt auf Workspace 2 und öffnet den Browser |
-| *„Starte Spotify still auf Workspace 4.“* | Startet Spotify im Hintergrund auf Workspace 4, ohne den aktuellen Workspace zu verlassen |
-| *„Mach den Taschenrechner auf.“* | Öffnet den Rechner (Alias: `calculator` / `rechner` / `taschenrechner`) |
-| *„Öffne den Dateimanager.“* | Startet deinen Dateimanager (`files` / `dateimanager`) |
-| *„Starte Obsidian.“* | Startet eine beliebige installierte App nach Namen |
-| *„Öffne github.com im Browser.“* | Öffnet `https://github.com` im Standardbrowser (`open_url`) |
+| *"Open a terminal."* | Launches your default terminal (`open_app`) |
+| *"Open the browser on workspace 2."* | Switches to workspace 2 and opens the browser |
+| *"Launch Spotify silently on workspace 4."* | Starts Spotify on workspace 4 without leaving your current workspace |
+| *"Open the calculator."* | Launches the calculator (`calculator` alias) |
+| *"Open the file manager."* | Launches your file manager (`files` alias) |
+| *"Start Obsidian."* | Launches any installed application by name |
+| *"Open github.com in the browser."* | Opens `https://github.com` in your default browser (`open_url`) |
 
 ---
 
-## 2. Workspaces wechseln
+## 2. Switching Workspaces
 
-| Sprachbefehl | Was passiert |
+| Voice Command | Action |
 |---|---|
-| *„Wechsle auf Workspace 3.“* | Springt direkt zu Workspace 3 (`switch_workspace`) |
-| *„Geh einen Workspace weiter.“* | Wechselt zum nächsten Workspace (`e+1`) |
-| *„Zurück zum vorherigen Workspace.“* | Wechselt zum vorherigen Workspace (`e-1`) |
-| *„Öffne einen leeren Workspace.“* | Springt zum nächsten freien Workspace (`empty`) |
+| *"Switch to workspace 3."* | Jumps directly to workspace 3 (`switch_workspace`) |
+| *"Go to the next workspace."* | Moves to the next workspace (`e+1`) |
+| *"Go back to the previous workspace."* | Moves to the previous workspace (`e-1`) |
+| *"Open an empty workspace."* | Switches to the next unused workspace (`empty`) |
 
 ---
 
-## 3. Fenster fokussieren, verschieben & schließen
+## 3. Focusing, Moving & Closing Windows
 
-| Sprachbefehl | Was passiert |
+| Voice Command | Action |
 |---|---|
-| *„Fokussiere Firefox.“* | Aktiviert das Firefox-Fenster (`focus_window`) |
-| *„Wechsle zum Fenster links.“* | Bewegt den Fokus nach links (`left` / `right` / `up` / `down`) |
-| *„Verschiebe dieses Fenster auf Workspace 3.“* | Verschiebt das aktive Fenster auf Workspace 3 und folgt ihm |
-| *„Schieb das Terminal still auf Workspace 5.“* | Verschiebt das Terminal auf Workspace 5, ohne selbst zu wechseln (`follow: false`) |
-| *„Verschiebe das Fenster nach rechts.“* | Bewegt das aktive Kachel-Fenster im Layout nach rechts (`move_window_direction`) |
-| *„Tausche dieses Fenster mit dem linken.“* | Tauscht die Position mit dem Nachbarfenster (`swap: true`) |
-| *„Schließe dieses Fenster.“* | Schließt das aktive Fenster (`close_window`) |
-| *„Schließe den Taschenrechner.“* | Schließt gezielt ein bestimmtes Fenster nach App-Name/Titel |
+| *"Focus Firefox."* | Activates the Firefox window (`focus_window`) |
+| *"Focus the window on the left."* | Moves focus left (`left` / `right` / `up` / `down`) |
+| *"Move this window to workspace 3."* | Moves the active window to workspace 3 and follows it |
+| *"Send the terminal silently to workspace 5."* | Moves the terminal to workspace 5 without switching view (`follow: false`) |
+| *"Move this window to the right."* | Moves the active tiled window right (`move_window_direction`) |
+| *"Swap this window with the one on the left."* | Swaps positions with the neighboring window (`swap: true`) |
+| *"Close this window."* | Closes the active window (`close_window`) |
+| *"Close the calculator."* | Closes a specific window matched by app class or title |
 
 ---
 
-## 4. Fenstergröße, Floating, Fullscreen & Layout
+## 4. Resizing, Floating, Fullscreen & Layout
 
-| Sprachbefehl | Was passiert |
+| Voice Command | Action |
 |---|---|
-| *„Mach das Fenster größer.“* | Vergrößert das aktive Fenster (`resize_window`, Preset `larger`) |
-| *„Mach das Fenster kleiner.“* | Verkleinert das aktive Fenster (`smaller`) |
-| *„Mach das Terminal breiter.“* | Verbreitert das Terminal-Fenster (`wider`) |
-| *„Mach das Fenster deutlich schmaler.“* | Verringert die Breite (mit größerem Pixel-Schritt) |
-| *„Mach das Fenster 200 Pixel höher.“* | Passt die Höhe exakt um `+200 px` an (`dy: 200`) |
-| *„Schalte Floating ein.“* | Macht das Fenster schwebend und zentriert es (`toggle_floating`) |
-| *„Pinne dieses Fenster auf allen Workspaces.“* | Pinnt ein schwebendes Fenster über alle Workspaces (`pin_window`) |
-| *„Vollbild an.“* | Schaltet echtes Vollbild um (`toggle_fullscreen`, Mode `full`) |
-| *„Maximiere das Fenster.“* | Maximiert das Fenster, während die Omarchy-Bar sichtbar bleibt (`maximize`) |
-| *„Dreh den Split um.“* | Wechselt zwischen horizontalem und vertikalem Split (`toggle_split`) |
+| *"Make this window larger."* | Enlarges the active window (`resize_window`, preset `larger`) |
+| *"Make this window smaller."* | Shrinks the active window (`smaller`) |
+| *"Make the terminal wider."* | Widens the terminal window (`wider`) |
+| *"Make this window much narrower."* | Narrows the active window with a larger pixel step |
+| *"Make this window 200 pixels taller."* | Increases window height by `+200 px` (`dy: 200`) |
+| *"Toggle floating."* | Toggles floating mode and centers the window (`toggle_floating`) |
+| *"Pin this window across all workspaces."* | Pins a floating window on every workspace (`pin_window`) |
+| *"Go fullscreen."* | Toggles true fullscreen mode (`toggle_fullscreen`, mode `full`) |
+| *"Maximize this window."* | Maximizes the window while keeping the Omarchy bar visible (`maximize`) |
+| *"Toggle the split direction."* | Switches between horizontal and vertical dwindle split (`toggle_split`) |
 
 ---
 
-## 5. Text diktieren, Shortcuts & Zwischenablage
+## 5. Dictation, Shortcuts & Clipboard
 
-| Sprachbefehl | Was passiert |
+| Voice Command | Action |
 |---|---|
-| *„Tippe: Hallo, ich bin gleich im Meeting.“* | Tippt den Text in das aktuell fokussierte Fenster (`type_text`) |
-| *„Schreib git status und drück Enter.“* | Tippt `git status` und bestätigt mit `Return` (`press_enter: true`) |
-| *„Drück Steuerung T.“* | Öffnet z. B. einen neuen Browser-Tab (`press_keys`: `ctrl+t`) |
-| *„Drück Steuerung Shift T.“* | Stellt den zuletzt geschlossenen Tab wieder her (`ctrl+shift+t`) |
-| *„Kopieren.“* / *„Einfügen.“* | Sendet `ctrl+c` bzw. `ctrl+v` |
-| *„Drück Escape.“* | Sendet die Escape-Taste (`Escape`) |
-| *„Kopiere folgenden Text in die Zwischenablage: …“* | Legt den Text direkt ins Wayland-Clipboard (`set_clipboard`) |
-| *„Was ist gerade in meiner Zwischenablage?“* | Liest das Clipboard aus (`get_clipboard`) |
+| *"Type: Hello, I'll be right there."* | Types text into the currently focused window (`type_text`) |
+| *"Type git status and press enter."* | Types `git status` followed by `Return` (`press_enter: true`) |
+| *"Press Control T."* | Opens a new tab (`press_keys`: `ctrl+t`) |
+| *"Press Control Shift T."* | Reopens the last closed tab (`ctrl+shift+t`) |
+| *"Copy."* / *"Paste."* | Sends `ctrl+c` or `ctrl+v` |
+| *"Press Escape."* | Sends the Escape key (`Escape`) |
+| *"Copy this text to the clipboard: ..."* | Places text onto the Wayland clipboard (`set_clipboard`) |
+| *"What is currently in my clipboard?"* | Reads the Wayland clipboard (`get_clipboard`) |
 
 ---
 
-## 6. Lautstärke, Medien & Benachrichtigungen
+## 6. Volume, Media & Notifications
 
-| Sprachbefehl | Was passiert |
+| Voice Command | Action |
 |---|---|
-| *„Stell die Lautstärke auf 50 Prozent.“* | Setzt die Systemlautstärke auf 50 % (`set_volume`) |
-| *„Mach etwas lauter.“* / *„Mach 15 Prozent leiser.“* | Ändert die Lautstärke relativ (`+10` / `-15`) |
-| *„Ton aus.“* / *„Stummschaltung umschalten.“* | Mutet oder toggelt den Audio-Ausgang (`mute`) |
-| *„Musik pausieren.“* / *„Weiter abspielen.“* | Steuert laufende Medienplayer via `playerctl` (`media_control`) |
-| *„Nächster Song.“* / *„Vorheriger Titel.“* | Springt zum nächsten/vorherigen Track |
-| *„Zeig mir eine Benachrichtigung: In 10 Minuten startet der Call.“* | Sendet eine Desktop-Notification (`send_notification`) |
+| *"Set volume to 50 percent."* | Sets system volume to 50% (`set_volume`) |
+| *"Turn the volume up."* / *"Lower volume by 15 percent."* | Adjusts volume relatively (`+10` / `-15`) |
+| *"Mute audio."* / *"Toggle mute."* | Mutes or toggles system audio (`mute`) |
+| *"Pause the music."* / *"Resume playback."* | Controls active media players via `playerctl` (`media_control`) |
+| *"Next track."* / *"Previous song."* | Skips forward or backward |
+| *"Show a notification: Standup starts in 10 minutes."* | Sends a desktop notification (`send_notification`) |
 
 ---
 
-## 7. Desktop-Zustand abfragen
+## 7. Querying Desktop State
 
-| Sprachbefehl | Was passiert |
+| Voice Command | Action |
 |---|---|
-| *„Welche Fenster sind gerade offen?“* | Liest alle offenen Hyprland-Fenster (`list_windows`) |
-| *„Was läuft auf Workspace 2?“* | Filtert offene Fenster nach Workspace 2 |
-| *„Auf welchem Workspace bin ich gerade?“* | Prüft den aktiven Workspace (`list_workspaces`) |
-| *„Welche Monitore sind angeschlossen?“* | Listet Monitore und Auflösungen (`list_monitors`) |
+| *"Which windows are currently open?"* | Lists all open Hyprland windows (`list_windows`) |
+| *"What is running on workspace 2?"* | Filters open windows by workspace 2 |
+| *"Which workspace am I on?"* | Checks the active workspace (`list_workspaces`) |
+| *"Which monitors are connected?"* | Lists connected monitors and resolutions (`list_monitors`) |
 
 ---
 
-## 8. Kombinierte Befehle (Multi-Step)
+## 8. Multi-Step Chained Commands
 
-Omadive kann mehrere Aktionen aus einem einzigen gesprochenen Satz nacheinander ausführen:
+Omadive can chain multiple tool calls from a single spoken sentence:
 
-- *„Öffne ein Terminal auf Workspace 2 und mach es danach breiter.“*
-- *„Verschiebe Firefox auf Workspace 3, wechsle auf Workspace 1 und mach die Musik aus.“*
-- *„Starte den Browser, öffne news.ycombinator.com und schalte auf Maximieren.“*
-- *„Fokussiere das Terminal, tippe `htop` und drück Enter.“*
-- *„Schalte Floating ein, mach das Fenster etwas kleiner und pinne es an.“*
+- *"Open a terminal on workspace 2 and make it wider."*
+- *"Move Firefox to workspace 3, switch to workspace 1, and pause the music."*
+- *"Open the browser, go to news.ycombinator.com, and maximize the window."*
+- *"Focus the terminal, type htop, and press enter."*
+- *"Toggle floating, make the window smaller, and pin it."*
 
 ---
 
-## Tipps für beste Ergebnisse
+## Tips for Best Results
 
-- **Kurz & klar sprechen:** Im Push-to-Talk-Modus einfach `F9` (oder `ALT + SPACE`) gedrückt halten, normal sprechen und kurz nach dem letzten Wort loslassen.
-- **Trockentest per CLI:** Mit `omadive --dry-run run "<Befehl>"` kannst du jederzeit gefahrlos testen, welche Tools Omadive für eine Formulierung auswählen würde, ohne etwas am Desktop zu verändern.
-- **Not-Aus:** Ein **Rechtsklick** aufs Mikrofon-Icon in der Omarchy-Bar (oder `omadive cancel`) bricht laufende Aktionen sofort ab.
+- **Speak naturally while holding Push-to-Talk:** Hold `F9` (or `ALT + SPACE`), speak your command, and release right after finishing.
+- **Dry-run from the CLI:** Run `omadive --dry-run run "<command>"` to inspect which tools Omadive would invoke without modifying your desktop.
+- **Instant cancel:** **Right-click** the microphone icon in the Omarchy bar (or run `omadive cancel`) to stop any active recording or action immediately.

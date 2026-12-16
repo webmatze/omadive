@@ -191,14 +191,14 @@ async def test_input_and_system_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     assert res_keys.ok
     assert invocations[0][0] == ["wtype", "-M", "ctrl", "-M", "shift", "-k", "t", "-m", "shift", "-m", "ctrl"]
 
-    res_type = await reg.execute("type_text", {"text": "Hallo Welt", "press_enter": True})
+    res_type = await reg.execute("type_text", {"text": "Hello world", "press_enter": True})
     assert res_type.ok
-    assert invocations[1][0] == ["wtype", "--", "Hallo Welt"]
+    assert invocations[1][0] == ["wtype", "--", "Hello world"]
     assert invocations[2][0] == ["wtype", "-k", "Return"]
 
-    res_clip = await reg.execute("set_clipboard", {"text": "kopiert"})
+    res_clip = await reg.execute("set_clipboard", {"text": "copied"})
     assert res_clip.ok
-    assert invocations[3] == (["wl-copy"], b"kopiert")
+    assert invocations[3] == (["wl-copy"], b"copied")
 
     res_vol = await reg.execute("set_volume", {"delta": -10})
     assert res_vol.ok

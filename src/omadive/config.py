@@ -80,7 +80,7 @@ class SafetyConfig(BaseModel):
 class OmadiveConfig(BaseModel):
     """Top-level Omadive runtime configuration."""
 
-    language: str = "de"
+    language: str = "en"
     socket_path: Path = Field(default_factory=default_socket_path)
     provider: ProviderConfig = Field(default_factory=ProviderConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)

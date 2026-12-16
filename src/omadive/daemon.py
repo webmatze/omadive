@@ -48,7 +48,7 @@ class OmadiveDaemon:
 
         self.active: bool = False
         self.state: str = "off"
-        self.detail: str = "Bereit"
+        self.detail: str = "Ready"
         self.last_reply: str = ""
         self.last_action: str = ""
         self.last_error: str = ""
@@ -64,8 +64,8 @@ class OmadiveDaemon:
 
     def _idle_active_state(self) -> tuple[str, str]:
         if self.config.audio.activation_mode == "ptt":
-            return "armed", "Bereit (Push-to-Talk halten)"
-        return "listening", "Hört zu..."
+            return "armed", "Ready (hold Push-to-Talk)"
+        return "listening", "Listening..."
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -150,9 +150,9 @@ class OmadiveDaemon:
         self.active = True
         self.last_error = ""
         if self.config.audio.activation_mode == "ptt":
-            self._set_state("armed", detail="Bereit (Push-to-Talk halten)")
+            self._set_state("armed", detail="Ready (hold Push-to-Talk)")
         else:
-            self._set_state("listening", detail="Hört zu...")
+            self._set_state("listening", detail="Listening...")
             self._voice_task = asyncio.create_task(self._voice_loop(), name="omadive-voice-loop")
         return self.snapshot()
 
@@ -177,7 +177,7 @@ class OmadiveDaemon:
                 await self._voice_task
         self._voice_task = None
 
-        self._set_state("off", detail="Inaktiv")
+        self._set_state("off", detail="Inactive")
         return self.snapshot()
 
     async def toggle(self) -> dict[str, Any]:
@@ -195,7 +195,7 @@ class OmadiveDaemon:
         self.config.audio.activation_mode = norm  # type: ignore[assignment]
         if was_active:
             return await self.start_listening()
-        self._set_state("off", detail=f"Modus: {norm.upper()} (Inaktiv)")
+        self._set_state("off", detail=f"Mode: {norm.upper()} (Inactive)")
         return self.snapshot()
 
     async def ptt_start(self, *, force: bool = False) -> dict[str, Any]:
@@ -221,7 +221,7 @@ class OmadiveDaemon:
 
         self._ptt_recorder = recorder
         self._ptt_forced = force and not self.active
-        self._set_state("recording", detail="Aufnahme (Push-to-Talk)...")
+        self._set_state("recording", detail="Recording (Push-to-Talk)...")
         return {"ok": True, "recording": True, "status": self.snapshot()}
 
     async def ptt_stop(self) -> dict[str, Any]:
@@ -240,7 +240,7 @@ class OmadiveDaemon:
             self._set_state("error", detail=str(exc), last_error=str(exc))
             return {"ok": False, "sent": False, "error": str(exc), "status": self.snapshot()}
 
-        idle_state, idle_detail = self._idle_active_state() if self.active else ("off", "Inaktiv")
+        idle_state, idle_detail = self._idle_active_state() if self.active else ("off", "Inactive")
 
         if not clip.should_send:
             self._set_state(idle_state, detail=idle_detail)
@@ -269,8 +269,8 @@ class OmadiveDaemon:
         try:
             result = await agent.run_audio(clip.wav_bytes)
         except asyncio.CancelledError:
-            idle_state, idle_detail = self._idle_active_state() if self.active else ("off", "Inaktiv")
-            self._set_state(idle_state, detail="Abgebrochen")
+            idle_state, idle_detail = self._idle_active_state() if self.active else ("off", "Inactive")
+            self._set_state(idle_state, detail="Cancelled")
             raise
         except Exception as exc:
             self._set_state("error", detail=str(exc), last_error=str(exc))
@@ -278,7 +278,7 @@ class OmadiveDaemon:
         finally:
             self._active_run_task = None
 
-        next_state, default_detail = self._idle_active_state() if (self.active and not forced) else ("off", "Inaktiv")
+        next_state, default_detail = self._idle_active_state() if (self.active and not forced) else ("off", "Inactive")
 
         if result.ok:
             if result.noop:
@@ -287,7 +287,7 @@ class OmadiveDaemon:
                 last_act = result.actions[-1]["tool"] if result.actions else self.last_action
                 self._set_state(
                     next_state,
-                    detail=result.reply or "Ausgeführt",
+                    detail=result.reply or "Done",
                     last_reply=result.reply,
                     last_action=last_act,
                     last_error="",
@@ -295,8 +295,8 @@ class OmadiveDaemon:
         else:
             self._set_state(
                 next_state if self.active else "error",
-                detail=f"Fehler: {result.error}",
-                last_error=result.error or "Unbekannter Fehler",
+                detail=f"Error: {result.error}",
+                last_error=result.error or "Unknown error",
             )
 
     async def run_text_command(self, text: str) -> dict[str, Any]:
@@ -306,13 +306,13 @@ class OmadiveDaemon:
             self._set_state("error", detail=str(exc), last_error=str(exc))
             return {"ok": False, "error": str(exc), "status": self.snapshot()}
 
-        prev_state, prev_detail = self._idle_active_state() if self.active else ("off", "Bereit")
+        prev_state, prev_detail = self._idle_active_state() if self.active else ("off", "Ready")
         task = asyncio.create_task(agent.run_text(text))
         self._active_run_task = task
         try:
             result = await task
         except asyncio.CancelledError:
-            self._set_state(prev_state, detail="Abgebrochen")
+            self._set_state(prev_state, detail="Cancelled")
             return {"ok": False, "error": "Cancelled", "status": self.snapshot()}
         finally:
             self._active_run_task = None
@@ -329,8 +329,8 @@ class OmadiveDaemon:
         else:
             self._set_state(
                 "error" if not self.active else prev_state,
-                detail=result.error or "Fehler",
-                last_error=result.error or "Fehler",
+                detail=result.error or "Error",
+                last_error=result.error or "Error",
             )
         return {
             "ok": result.ok,
@@ -348,7 +348,7 @@ class OmadiveDaemon:
                 if not self.active:
                     break
                 if event.kind == "speech_start":
-                    self._set_state("speech", detail="Sprache erkannt...")
+                    self._set_state("speech", detail="Speech detected...")
                 elif event.kind == "utterance":
                     task = asyncio.create_task(agent.run_audio(event.wav_bytes))
                     self._active_run_task = task
@@ -361,12 +361,12 @@ class OmadiveDaemon:
                         break
                     if result.ok:
                         if result.noop:
-                            self._set_state("listening", detail="Hört zu...")
+                            self._set_state("listening", detail="Listening...")
                         else:
                             last_act = result.actions[-1]["tool"] if result.actions else self.last_action
                             self._set_state(
                                 "listening",
-                                detail=result.reply or "Ausgeführt",
+                                detail=result.reply or "Done",
                                 last_reply=result.reply,
                                 last_action=last_act,
                                 last_error="",
@@ -374,8 +374,8 @@ class OmadiveDaemon:
                     else:
                         self._set_state(
                             "listening",
-                            detail=f"Fehler: {result.error}",
-                            last_error=result.error or "Unbekannter Fehler",
+                            detail=f"Error: {result.error}",
+                            last_error=result.error or "Unknown error",
                         )
         except asyncio.CancelledError:
             raise
@@ -519,7 +519,7 @@ async def watch_daemon_status(socket_path: Path) -> AsyncIterator[dict[str, Any]
                 "active": False,
                 "state": "stopped",
                 "mode": "ptt",
-                "detail": "Daemon läuft nicht (Klick zum Starten)",
+                "detail": "Daemon not running (click to start)",
                 "last_reply": "",
                 "last_action": "",
                 "last_error": "",

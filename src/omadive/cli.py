@@ -83,7 +83,7 @@ async def _cmd_socket_action(
                     {
                         "ok": False,
                         "error": "Omadive daemon is not running. Start it with: omadive daemon",
-                        "status": {"active": False, "state": "stopped", "detail": "Daemon läuft nicht"},
+                        "status": {"active": False, "state": "stopped", "detail": "Daemon not running"},
                     },
                     ensure_ascii=False,
                 )
@@ -103,7 +103,7 @@ async def _cmd_status(config: OmadiveConfig, *, watch: bool, as_json: bool) -> i
         res = await send_daemon_command(config.socket_path, {"cmd": "status"})
         snap = res.get("status", res)
     except (FileNotFoundError, ConnectionRefusedError, OSError):
-        snap = {"active": False, "state": "stopped", "detail": "Daemon läuft nicht"}
+        snap = {"active": False, "state": "stopped", "detail": "Daemon not running"}
 
     if as_json:
         print(json.dumps(snap, ensure_ascii=False))
@@ -148,13 +148,13 @@ async def _cmd_listen_once(config: OmadiveConfig) -> int:
     stt = create_stt_provider(config)
     agent = DesktopAgent(config=config, registry=registry, llm_provider=llm, stt_provider=stt)
 
-    print("Höre zu (sprich jetzt deinen Befehl)...", file=sys.stderr, flush=True)
+    print("Listening (speak your command now)...", file=sys.stderr, flush=True)
     try:
         async for event in stream_pipewire_utterances(config.audio):
             if event.kind == "speech_start":
-                print("Sprache erkannt...", file=sys.stderr, flush=True)
+                print("Speech detected...", file=sys.stderr, flush=True)
             elif event.kind == "utterance":
-                print(f"Audio aufgenommen ({event.duration_ms} ms), verarbeite...", file=sys.stderr, flush=True)
+                print(f"Recorded audio ({event.duration_ms} ms), processing...", file=sys.stderr, flush=True)
                 result = await agent.run_audio(event.wav_bytes)
                 print(
                     json.dumps(
@@ -171,7 +171,7 @@ async def _cmd_listen_once(config: OmadiveConfig) -> int:
                 )
                 return 0 if result.ok else 1
     except RuntimeError as exc:
-        print(f"Fehler: {exc}", file=sys.stderr)
+        print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 0
 
@@ -180,7 +180,7 @@ def _cmd_audio_sources() -> int:
     if pactl := shutil.which("pactl"):
         res = subprocess.run([pactl, "list", "short", "sources"], capture_output=True, text=True, check=False)
         if res.returncode == 0 and res.stdout.strip():
-            print("Verfügbare Audio-Quellen (pactl):")
+            print("Available audio sources (pactl):")
             print(res.stdout.strip())
             return 0
     if wpctl := shutil.which("wpctl"):
@@ -188,7 +188,7 @@ def _cmd_audio_sources() -> int:
         if res.returncode == 0:
             print(res.stdout.strip())
             return 0
-    print("Weder pactl noch wpctl konnte aktive Audio-Quellen ermitteln.", file=sys.stderr)
+    print("Neither pactl nor wpctl could list active audio sources.", file=sys.stderr)
     return 1
 
 
@@ -279,7 +279,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_status.add_argument("--watch", action="store_true", help="Continuously stream JSON-lines status updates")
 
     p_run = sub.add_parser("run", help="Run a single natural-language desktop command")
-    p_run.add_argument("text", help="Command text (e.g. 'Öffne ein Terminal auf Workspace 2')")
+    p_run.add_argument("text", help="Command text (e.g. 'Open a terminal on workspace 2')")
     p_run.add_argument("--daemon", action="store_true", help="Send the command through the running daemon")
 
     p_listen = sub.add_parser("listen-once", help="Record one spoken command from PipeWire and execute it")

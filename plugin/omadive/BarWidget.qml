@@ -18,7 +18,7 @@ Ui.BarWidget {
     property bool active: false
     property string daemonState: "stopped"
     property string daemonMode: "ptt"
-    property string detailText: "Omadive (Klick zum Starten)"
+    property string detailText: "Omadive (click to start)"
     property string lastReply: ""
     property string lastAction: ""
     property string lastError: ""
@@ -41,10 +41,10 @@ Ui.BarWidget {
         var modeTag = daemonMode ? (" [" + daemonMode.toUpperCase() + "]") : "";
         var lines = ["Omadive Voice Control" + modeTag + " — " + daemonState];
         if (detailText) lines.push(detailText);
-        if (lastAction) lines.push("Letzte Aktion: " + lastAction);
-        if (lastReply) lines.push("Antwort: " + lastReply);
-        if (lastError) lines.push("Fehler: " + lastError);
-        lines.push("Linksklick: An/Aus | Rechtsklick: Stopp");
+        if (lastAction) lines.push("Last action: " + lastAction);
+        if (lastReply) lines.push("Reply: " + lastReply);
+        if (lastError) lines.push("Error: " + lastError);
+        lines.push("Left click: On/Off | Right click: Stop");
         return lines.join("\n");
     }
 

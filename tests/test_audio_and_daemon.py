@@ -129,7 +129,7 @@ class StubLLM(LLMProvider):
 
     async def generate(self, *, system_prompt: str, messages: list[Message], tools: list[Any]) -> ProviderTurn:
         if any(m.role == "tool" for m in messages):
-            return ProviderTurn(text="Fenster maximiert.")
+            return ProviderTurn(text="Window maximized.")
         return ProviderTurn(tool_calls=[ToolCall(id="1", name="toggle_fullscreen", arguments={"mode": "maximize"})])
 
 
@@ -188,9 +188,9 @@ async def test_daemon_socket_toggle_text_subscribe_and_voice(tmp_path: Path) -> 
         assert "fullscreen:maximize" in calls
 
         # Text command through daemon works too
-        text_res = await send_daemon_command(sock_path, {"cmd": "text", "text": "Maximieren"})
+        text_res = await send_daemon_command(sock_path, {"cmd": "text", "text": "Maximize"})
         assert text_res["ok"]
-        assert text_res["reply"] == "Fenster maximiert."
+        assert text_res["reply"] == "Window maximized."
 
         # Toggle OFF stops voice loop cleanly
         stopped = await send_daemon_command(sock_path, {"cmd": "toggle"})
