@@ -144,7 +144,39 @@ async def _cmd_run(config: OmadiveConfig, text: str, *, via_daemon: bool) -> int
         payload_req: dict[str, Any] = {"cmd": "text", "text": text}
         if config.safety.mode == "dry-run":
             payload_req["dry_run"] = True
-        res = await send_daemon_command(config.socket_path, payload_req, timeout=60.0)
+        client_timeout = max(
+            60.0,
+            float(config.safety.confirm_timeout_seconds) + float(config.provider.timeout_seconds) * 2.0,
+        )
+        try:
+            res = await send_daemon_command(config.socket_path, payload_req, timeout=client_timeout)
+        except TimeoutError:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Timed out after {int(client_timeout)}s waiting for daemon response "
+                            "(the daemon may still be completing or awaiting confirmation; check 'omadive status' or run 'omadive abort')."
+                        ),
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 1
+        except (FileNotFoundError, ConnectionRefusedError, OSError):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "Omadive daemon is not running. Start it with: omadive daemon",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+            return 1
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok", False) else 1
 
@@ -473,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "mcp":
         dry_run = config.safety.mode == "dry-run"
         allow_destructive = bool(args.allow_destructive) or config.safety.mode == "permissive"
+        blocked_tools = set() if allow_destructive else set(config.safety.confirm_tools)
         audit_logger = AuditLogger(config.safety.audit_log_path, enabled=config.safety.audit_log)
         if args.transport == "http":
             asyncio.run(
@@ -482,6 +515,7 @@ def main(argv: list[str] | None = None) -> int:
                     path=args.path,
                     dry_run=dry_run,
                     allow_destructive=allow_destructive,
+                    blocked_tools=blocked_tools,
                     audit_logger=audit_logger,
                 )
             )
@@ -490,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
                 run_mcp_stdio(
                     dry_run=dry_run,
                     allow_destructive=allow_destructive,
+                    blocked_tools=blocked_tools,
                     audit_logger=audit_logger,
                 )
             )

@@ -28,6 +28,23 @@ class DiagnosticCheck:
         return asdict(self)
 
 
+def _detect_model_mismatch(provider: str, model: str) -> str | None:
+    """Flag obvious provider/model mismatches (e.g. legacy OMADIVE_MODEL=gemini-* with provider=ollama)."""
+    p = provider.lower()
+    m = model.strip().lower()
+    if not m or m == "auto":
+        return None
+    if p in {"ollama", "openai", "anthropic"} and m.startswith("gemini-"):
+        return f"Model '{model}' looks like a Gemini model, but provider is '{provider}'."
+    if p == "gemini" and m.startswith(("gpt-", "o1-", "o3-", "o4-", "claude-")):
+        return f"Model '{model}' does not match provider 'gemini'."
+    if p == "anthropic" and m.startswith(("gpt-", "o1-", "o3-", "o4-", "gemini-")):
+        return f"Model '{model}' does not match provider 'anthropic'."
+    if p == "openai" and m.startswith(("claude-", "gemini-")):
+        return f"Model '{model}' does not match provider 'openai'."
+    return None
+
+
 def _run_quick(cmd: list[str], *, timeout: float = 3.0) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
@@ -183,17 +200,10 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
 
     # 6. Active AI provider readiness
     prov = config.provider.provider.lower()
+    mismatch = _detect_model_mismatch(prov, config.provider.model)
     if prov in {"gemini", "openai", "anthropic", "openrouter"}:
         key = config.resolve_api_key()
-        if key:
-            checks.append(
-                DiagnosticCheck(
-                    name="ai_provider",
-                    status="ok",
-                    detail=f"{prov} ({config.provider.model}) configured with API key",
-                )
-            )
-        else:
+        if not key:
             env_hint = {
                 "gemini": "GEMINI_API_KEY",
                 "openai": "OPENAI_API_KEY",
@@ -208,17 +218,44 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
                     hint=f"Set {env_hint} in ~/.config/omadive/.env or switch to a local provider (ollama / omarchy).",
                 )
             )
+        elif mismatch:
+            checks.append(
+                DiagnosticCheck(
+                    name="ai_provider",
+                    status="warn",
+                    detail=mismatch,
+                    hint="Unset OMADIVE_MODEL in .env or set a model matching this provider.",
+                )
+            )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    name="ai_provider",
+                    status="ok",
+                    detail=f"{prov} ({config.provider.model}) configured with API key",
+                )
+            )
     elif prov == "ollama":
         ollama_bin = shutil.which("ollama")
         base_url = config.provider.base_url or "http://127.0.0.1:11434/v1"
-        checks.append(
-            DiagnosticCheck(
-                name="ai_provider",
-                status="ok" if ollama_bin else "warn",
-                detail=f"ollama ({config.provider.model}) -> {base_url}",
-                hint="" if ollama_bin else "Ensure your Ollama or OpenAI-compatible server is running.",
+        if mismatch:
+            checks.append(
+                DiagnosticCheck(
+                    name="ai_provider",
+                    status="warn",
+                    detail=mismatch,
+                    hint="Unset OMADIVE_MODEL in .env or set an Ollama model (e.g. qwen2.5:7b).",
+                )
             )
-        )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    name="ai_provider",
+                    status="ok" if ollama_bin else "warn",
+                    detail=f"ollama ({config.provider.model}) -> {base_url}",
+                    hint="" if ollama_bin else "Ensure your Ollama or OpenAI-compatible server is running.",
+                )
+            )
     elif prov == "omarchy":
         discovered = discover_omarchy_model_endpoint(config.provider.model)
         if discovered:

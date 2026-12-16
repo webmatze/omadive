@@ -140,6 +140,17 @@ async def test_hyprland_tools_with_mocked_hyprctl(monkeypatch: pytest.MonkeyPatc
     assert ["hyprctl", "dispatch", 'hl.dsp.focus({ workspace = "2" })'] in invocations
     assert ["hyprctl", "dispatch", 'hl.dsp.exec_cmd("alacritty", { workspace = "2" })'] in invocations
 
+    # Security: open_app must refuse shell commands, metacharacters, omadive, and hyprctl
+    for unsafe_cmd in [
+        "sh -c 'sleep 2; omadive confirm'",
+        "hyprctl dispatch killactive",
+        "omadive confirm",
+        "firefox; rm -rf /",
+        "/usr/bin/bash",
+    ]:
+        bad_open = await reg.execute("open_app", {"app": unsafe_cmd})
+        assert not bad_open.ok, f"Expected open_app({unsafe_cmd!r}) to be rejected"
+
 
 @pytest.mark.asyncio
 async def test_open_app_silent_relocates_single_instance_browser(monkeypatch: pytest.MonkeyPatch) -> None:

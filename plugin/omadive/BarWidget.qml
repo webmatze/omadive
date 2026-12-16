@@ -25,6 +25,7 @@ Ui.BarWidget {
     property string lastError: ""
     property string pendingTool: ""
     property string pendingReason: ""
+    property string pendingConfirmationId: ""
 
     readonly property bool isConfirming: daemonState === "confirming"
 
@@ -83,9 +84,11 @@ Ui.BarWidget {
             if (payload.pending_confirmation && payload.pending_confirmation.tool) {
                 root.pendingTool = String(payload.pending_confirmation.tool);
                 root.pendingReason = payload.pending_confirmation.reason ? String(payload.pending_confirmation.reason) : "";
+                root.pendingConfirmationId = payload.pending_confirmation.id ? String(payload.pending_confirmation.id) : "";
             } else {
                 root.pendingTool = "";
                 root.pendingReason = "";
+                root.pendingConfirmationId = "";
             }
         } catch (err) {
             // Ignore malformed status lines
@@ -140,7 +143,7 @@ Ui.BarWidget {
     Process {
         id: confirmProcess
         running: false
-        command: [root.cliCommand, "confirm"]
+        command: root.pendingConfirmationId ? [root.cliCommand, "confirm", root.pendingConfirmationId] : [root.cliCommand, "confirm"]
         stdout: SplitParser {
             onRead: function(line) {
                 root.applyStatusJson(line);
@@ -151,7 +154,7 @@ Ui.BarWidget {
     Process {
         id: rejectProcess
         running: false
-        command: [root.cliCommand, "reject"]
+        command: root.pendingConfirmationId ? [root.cliCommand, "reject", root.pendingConfirmationId] : [root.cliCommand, "reject"]
         stdout: SplitParser {
             onRead: function(line) {
                 root.applyStatusJson(line);

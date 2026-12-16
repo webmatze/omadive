@@ -97,13 +97,13 @@ Omadive understands natural phrasing in **English, German, and other languages**
 |---|---|
 | *"Which themes are installed?"* | Lists available Omarchy themes and the active theme (`list_themes`) |
 | *"Switch theme to Nord."* / *"Change theme to Rose Pine."* | Applies any installed Omarchy theme (`set_theme`) |
-| *"Toggle nightlight."* | Toggles screen color temperature (`toggle_nightlight`) |
-| *"Turn on Do Not Disturb."* | Silences notifications (`toggle_dnd`) |
+| *"Turn on nightlight."* / *"Toggle nightlight."* | Sets or toggles screen color temperature (`toggle_nightlight`) |
+| *"Toggle Do Not Disturb."* | Toggles notification silencing (`toggle_dnd`) |
 | *"Keep the computer awake."* | Enables stay-awake / caffeine mode (`toggle_stay_awake`) |
 | *"Enable zen mode."* / *"Toggle fullscreen desktop."* | Hides the top bar and removes window gaps (`toggle_fullscreen_desktop`) |
-| *"Hide the top bar."* | Toggles Omarchy bar visibility (`toggle_bar`) |
+| *"Hide the top bar."* / *"Show the top bar."* | Hides, shows, or toggles Omarchy bar visibility (`toggle_bar`) |
 | *"Toggle window gaps."* | Switches Hyprland gaps between zero and default (`toggle_window_gaps`) |
-| *"Make this window glassy."* | Sets window transparency mode (`toggle_window_transparency`) |
+| *"Toggle window transparency."* | Toggles transparency for the currently focused window (`toggle_window_transparency`) |
 | *"Switch workspace layout to scrolling."* | Changes Hyprland workspace layout (`cycle_workspace_layout`) |
 | *"Set brightness to 70 percent."* / *"Dim screen by 15 percent."* | Adjusts display brightness (`set_brightness`) |
 | *"Switch power profile to performance."* | Sets Omarchy power profile (`set_power_profile`) |

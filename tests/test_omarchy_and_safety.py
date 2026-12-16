@@ -23,12 +23,21 @@ from omadive.tools import omarchy as omarchy_mod
 async def test_omarchy_native_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     invocations: list[list[str]] = []
 
-    async def fake_run(cmd: list[str], **_kwargs: Any) -> tuple[int, str, str]:
+    nightlight_on = False
+
+    async def fake_run(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
+        nonlocal nightlight_on
         invocations.append(cmd)
         if cmd == ["omarchy", "theme", "list"]:
             return 0, "Catppuccin\nGruvbox\nNord\nRose Pine\n", ""
         if cmd == ["omarchy", "theme", "current"]:
             return 0, "Catppuccin", ""
+        if cmd == ["omarchy", "toggle", "nightlight", "--status"]:
+            return 0, json.dumps({"enabled": nightlight_on, "temperature": 4000 if nightlight_on else None}), ""
+        if cmd == ["omarchy", "toggle", "nightlight"]:
+            assert kwargs.get("capture_output") is False
+            nightlight_on = not nightlight_on
+            return 0, "", ""
         if cmd == ["omarchy", "reminder", "show", "--json"]:
             return 0, json.dumps([{"minutes": 10, "message": "Check build"}]), ""
         return 0, "ok", ""
@@ -45,8 +54,13 @@ async def test_omarchy_native_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     assert set_t.ok and set_t.result["theme"] == "Rose Pine"
     assert ["omarchy", "theme", "set", "Rose Pine"] in invocations
 
-    assert (await reg.execute("toggle_nightlight")).ok
+    nl_on = await reg.execute("toggle_nightlight", {"state": "on"})
+    assert nl_on.ok and nl_on.result["enabled"] is True and nl_on.result["changed"] is True
     assert ["omarchy", "toggle", "nightlight"] in invocations
+
+    # Calling state="on" again when already enabled must be a no-op
+    nl_noop = await reg.execute("toggle_nightlight", {"state": "on"})
+    assert nl_noop.ok and nl_noop.result["enabled"] is True and nl_noop.result["changed"] is False
 
     assert (await reg.execute("toggle_dnd")).ok
     assert ["omarchy", "toggle", "notification", "silencing"] in invocations
@@ -66,8 +80,8 @@ async def test_omarchy_native_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     assert (await reg.execute("toggle_window_gaps")).ok
     assert ["omarchy", "hyprland", "window", "gaps", "toggle"] in invocations
 
-    assert (await reg.execute("toggle_window_transparency", {"mode": "glassy"})).ok
-    assert ["omarchy", "hyprland", "window", "transparency", "glassy"] in invocations
+    assert (await reg.execute("toggle_window_transparency")).ok
+    assert ["omarchy", "hyprland", "window", "transparency", "toggle"] in invocations
 
     assert (await reg.execute("cycle_workspace_layout", {"layout": "scrolling"})).ok
     assert ["omarchy", "hyprland", "workspace", "layout", "toggle", "scrolling"] in invocations
@@ -313,11 +327,17 @@ async def test_abort_cancels_confirming_loop_and_keeps_vad_loop_alive_with_hotsw
     from omadive.audio.capture import AudioEvent, pcm_to_wav
     from omadive.config import AudioConfig
 
-    # 1. Abort while waiting on confirmation must NOT run subsequent tools in the same turn
+    # 1. Abort while waiting on confirmation must NOT run subsequent tools, and MUST write audit log
     sock = tmp_path / "omadive-abort.sock"
+    abort_audit_path = tmp_path / "abort_history.jsonl"
     cfg = OmadiveConfig(
         socket_path=sock,
-        safety=SafetyConfig(confirm_destructive=True, osd_feedback=False, audit_log=False),
+        safety=SafetyConfig(
+            confirm_destructive=True,
+            osd_feedback=False,
+            audit_log=True,
+            audit_log_path=abort_audit_path,
+        ),
     )
     reg = ToolRegistry()
     executed: list[str] = []
@@ -341,6 +361,7 @@ async def test_abort_cancels_confirming_loop_and_keeps_vad_loop_alive_with_hotsw
         [
             ProviderTurn(
                 tool_calls=[
+                    ToolCall(id="0", name="type_text", arguments={"text": "before-confirm"}),
                     ToolCall(id="1", name="close_window", arguments={}),
                     ToolCall(id="2", name="type_text", arguments={"text": "should-not-run"}),
                 ]
@@ -352,7 +373,7 @@ async def test_abort_cancels_confirming_loop_and_keeps_vad_loop_alive_with_hotsw
     daemon = OmadiveDaemon(cfg, registry=reg, agent=agent)
     await daemon.start()
     try:
-        task = asyncio.create_task(send_daemon_command(sock, {"cmd": "text", "text": "Close and type"}))
+        task = asyncio.create_task(send_daemon_command(sock, {"cmd": "text", "text": "Type, close, and type"}))
         for _ in range(30):
             st = await send_daemon_command(sock, {"cmd": "status"})
             if st["status"]["state"] == "confirming":
@@ -364,9 +385,15 @@ async def test_abort_cancels_confirming_loop_and_keeps_vad_loop_alive_with_hotsw
         assert aborted["ok"]
         res = await asyncio.wait_for(task, timeout=3.0)
         assert res["ok"] is False
-        assert executed == []
+        assert executed == ["type:before-confirm"]
+        abort_entries = read_audit_history(abort_audit_path, limit=5)
+        assert len(abort_entries) == 1
+        assert abort_entries[0]["ok"] is False
+        assert abort_entries[0]["error"] == "Aborted"
+        assert abort_entries[0]["actions"][0]["tool"] == "type_text"
     finally:
         await daemon.close()
+    executed.clear()
 
     # 2. Malformed ToolCall parse_error is refused without executing close_window
     bad_provider = ScriptedProvider(
@@ -460,3 +487,74 @@ def test_doctor_runs_and_formats_json(tmp_path: Path) -> None:
     assert "Omadive Doctor" in report
     parsed = json.loads(doctor_to_json(checks))
     assert "checks" in parsed
+
+    # Doctor must warn on obvious provider/model mismatch (e.g. ollama + gemini-*)
+    mismatch_cfg = OmadiveConfig(
+        socket_path=tmp_path / "missing.sock",
+        provider=ProviderConfig(provider="ollama", model="gemini-3.5-flash-lite"),
+    )
+    mismatch_checks = {c.name: c for c in run_doctor(mismatch_cfg)}
+    assert mismatch_checks["ai_provider"].status == "warn"
+    assert "gemini" in mismatch_checks["ai_provider"].detail.lower()
+
+
+@pytest.mark.asyncio
+async def test_dry_run_cannot_be_disabled_over_socket_and_hotswap_restores_initial_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. dry_run: false over socket must NOT disable daemon safety.mode == "dry-run"
+    sock = tmp_path / "omadive-dry.sock"
+    monkeypatch.setenv("MY_CUSTOM_OPENAI_KEY", "sk-custom")
+    cfg = OmadiveConfig(
+        socket_path=sock,
+        provider=ProviderConfig(
+            provider="openai",
+            model="gpt-4.1-mini",
+            api_key_env="MY_CUSTOM_OPENAI_KEY",
+            base_url="https://proxy.example.com/v1",
+            extra_headers={"X-Custom": "secret-hdr"},
+        ),
+        safety=SafetyConfig(mode="dry-run", osd_feedback=False, audit_log=False),
+    )
+    reg = ToolRegistry()
+    ran: list[str] = []
+
+    async def fake_state() -> dict[str, Any]:
+        return {"windows": []}
+
+    async def fake_act() -> dict[str, Any]:
+        ran.append("executed")
+        return {"done": True}
+
+    reg.register(name="get_desktop_state", description="state", parameters={"type": "object", "properties": {}}, handler=fake_state, risk=ToolRisk.READ)
+    reg.register(name="do_action", description="act", parameters={"type": "object", "properties": {}}, handler=fake_act, risk=ToolRisk.ACTION)
+
+    provider = ScriptedProvider(
+        [
+            ProviderTurn(tool_calls=[ToolCall(id="1", name="do_action", arguments={})]),
+            ProviderTurn(text="Dry run only."),
+        ]
+    )
+    daemon = OmadiveDaemon(cfg, registry=reg, agent=DesktopAgent(config=cfg, registry=reg, llm_provider=provider))
+    await daemon.start()
+    try:
+        res = await send_daemon_command(sock, {"cmd": "text", "text": "Run action", "dry_run": False})
+        assert res["ok"]
+        assert res["actions"][0]["dry_run"] is True
+        assert ran == []
+
+        # 2. Hot-swap to ollama clears extra_headers & base_url; swapping back to openai restores them
+        sw1 = await send_daemon_command(sock, {"cmd": "set_provider", "provider": "ollama"})
+        assert sw1["ok"]
+        assert daemon.config.provider.extra_headers == {}
+        assert daemon.config.provider.base_url is None
+        assert daemon.config.provider.api_key_env is None
+
+        sw2 = await send_daemon_command(sock, {"cmd": "set_provider", "provider": "openai"})
+        assert sw2["ok"]
+        assert daemon.config.provider.api_key_env == "MY_CUSTOM_OPENAI_KEY"
+        assert daemon.config.provider.base_url == "https://proxy.example.com/v1"
+        assert daemon.config.provider.extra_headers == {"X-Custom": "secret-hdr"}
+    finally:
+        await daemon.close()

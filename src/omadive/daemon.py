@@ -42,6 +42,7 @@ class OmadiveDaemon:
         osd_runner: Callable[[str, str | None], Any] | None = None,
     ) -> None:
         self.config = config
+        self._initial_provider_config = config.provider.model_copy(deep=True)
         self.registry = registry or create_default_registry()
         self._injected_agent = agent
         self._agent: DesktopAgent | None = agent
@@ -250,21 +251,34 @@ class OmadiveDaemon:
 
         prev_cfg = self.config.provider.model_copy(deep=True)
         provider_changed = prev_cfg.provider != norm
+        returning_to_initial = norm == self._initial_provider_config.provider.lower()
         self.config.provider.provider = norm  # type: ignore[assignment]
         if model:
             self.config.provider.model = model.strip()
         elif provider_changed:
-            self.config.provider.model = DEFAULT_PROVIDER_MODELS.get(norm, self.config.provider.model)
+            if returning_to_initial:
+                self.config.provider.model = self._initial_provider_config.model
+            else:
+                self.config.provider.model = DEFAULT_PROVIDER_MODELS.get(norm, self.config.provider.model)
         if stt_provider:
             self.config.provider.stt_provider = stt_provider.strip().lower()  # type: ignore[assignment]
         elif provider_changed:
-            self.config.provider.stt_provider = "auto"
+            self.config.provider.stt_provider = (
+                self._initial_provider_config.stt_provider if returning_to_initial else "auto"
+            )
         if base_url is not None:
             self.config.provider.base_url = base_url.strip() or None
         elif provider_changed:
-            self.config.provider.base_url = None
+            self.config.provider.base_url = (
+                self._initial_provider_config.base_url if returning_to_initial else None
+            )
         if provider_changed:
-            self.config.provider.api_key_env = None
+            self.config.provider.api_key_env = (
+                self._initial_provider_config.api_key_env if returning_to_initial else None
+            )
+            self.config.provider.extra_headers = (
+                dict(self._initial_provider_config.extra_headers) if returning_to_initial else {}
+            )
 
         try:
             llm = create_llm_provider(self.config)
@@ -569,8 +583,15 @@ class OmadiveDaemon:
                 if not self.active:
                     break
                 if event.kind == "speech_start":
-                    self._set_state("speech", detail="Speech detected...")
+                    if self._pending_confirmation is None and (
+                        self._active_run_task is None or self._active_run_task.done()
+                    ):
+                        self._set_state("speech", detail="Speech detected...")
                 elif event.kind == "utterance":
+                    if self._pending_confirmation is not None or (
+                        self._active_run_task is not None and not self._active_run_task.done()
+                    ):
+                        continue
                     agent = self._ensure_agent()
                     task = asyncio.create_task(agent.run_audio(event.wav_bytes))
                     self._active_run_task = task
@@ -678,10 +699,10 @@ class OmadiveDaemon:
                 await self._write_json(writer, {"ok": True, "status": self.snapshot()})
             elif cmd == "text":
                 text = str(req.get("text", ""))
-                dry_run = req.get("dry_run")
+                req_dry_run = bool(req.get("dry_run")) if req.get("dry_run") is not None else False
                 res = await self.run_text_command(
                     text,
-                    dry_run=bool(dry_run) if dry_run is not None else None,
+                    dry_run=True if req_dry_run else None,
                 )
                 await self._write_json(writer, res)
             elif cmd == "subscribe":

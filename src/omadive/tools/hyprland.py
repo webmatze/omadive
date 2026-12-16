@@ -4,11 +4,59 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shlex
 import shutil
 from typing import Any
 
 from omadive.tools.registry import ToolRegistry, ToolRisk, run_subprocess
+
+_SHELL_META_RE = re.compile(r"[;&|`$<>()\n\r]")
+_SAFE_EXEC_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
+_BLOCKED_APP_EXECUTABLES: frozenset[str] = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "dash",
+        "ksh",
+        "csh",
+        "tcsh",
+        "python",
+        "python3",
+        "perl",
+        "ruby",
+        "node",
+        "bun",
+        "php",
+        "env",
+        "xargs",
+        "eval",
+        "exec",
+        "sudo",
+        "doas",
+        "pkexec",
+        "su",
+        "omadive",
+        "hyprctl",
+        "omarchy",
+        "kill",
+        "pkill",
+        "killall",
+        "rm",
+        "dd",
+        "mkfs",
+        "curl",
+        "wget",
+        "nc",
+        "ncat",
+        "socat",
+        "systemd-run",
+        "setsid",
+        "nohup",
+    }
+)
 
 # Friendly aliases for common voice requests on Omarchy / Linux desktops.
 APP_ALIASES: dict[str, list[str]] = {
@@ -141,10 +189,29 @@ def _resolve_app_command(app: str) -> str:
         for candidate in APP_ALIASES[lower]:
             if shutil.which(candidate):
                 return candidate
-    parts = shlex.split(raw)
-    if parts and shutil.which(parts[0]):
-        return raw
-    return raw
+        return APP_ALIASES[lower][0]
+    if _SHELL_META_RE.search(raw):
+        raise ValueError(
+            "Refused to launch application containing shell metacharacters. "
+            "Pass a single application name (e.g. 'firefox', 'obsidian', 'terminal')."
+        )
+    try:
+        parts = shlex.split(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid application name: {exc}") from exc
+    if len(parts) != 1:
+        raise ValueError(
+            "open_app only accepts a single application name (no shell commands or arguments)."
+        )
+    executable = parts[0]
+    if not _SAFE_EXEC_NAME_RE.match(executable):
+        raise ValueError(
+            f"Refused to launch unsafe application identifier '{executable}'. "
+            "Pass a plain executable name without paths or special characters."
+        )
+    if executable.lower() in _BLOCKED_APP_EXECUTABLES:
+        raise ValueError(f"Refused to launch blocked system/shell executable '{executable}' via open_app.")
+    return executable
 
 
 async def get_desktop_state() -> dict[str, Any]:

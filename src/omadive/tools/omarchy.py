@@ -8,8 +8,16 @@ from typing import Any
 from omadive.tools.registry import ToolRegistry, ToolRisk, run_subprocess
 
 
-async def _run_omarchy(args: list[str], *, timeout: float = 10.0) -> str:
-    rc, stdout, stderr = await run_subprocess(["omarchy", *args], timeout=timeout)
+async def _run_omarchy(
+    args: list[str],
+    *,
+    timeout: float = 10.0,
+    capture_output: bool = True,
+) -> str:
+    kwargs: dict[str, Any] = {"timeout": timeout}
+    if not capture_output:
+        kwargs["capture_output"] = False
+    rc, stdout, stderr = await run_subprocess(["omarchy", *args], **kwargs)
     if rc != 0:
         raise RuntimeError(stderr or stdout or f"omarchy {' '.join(args)} failed (exit {rc})")
     return stdout
@@ -53,16 +61,44 @@ async def set_theme(name: str) -> dict[str, Any]:
     return {"theme": chosen, "output": output}
 
 
-async def toggle_nightlight() -> dict[str, Any]:
-    """Toggle Omarchy nightlight screen temperature."""
-    output = await _run_omarchy(["toggle", "nightlight"])
-    return {"feature": "nightlight", "output": output}
+async def _read_nightlight_status() -> dict[str, Any] | None:
+    try:
+        raw = await _run_omarchy(["toggle", "nightlight", "--status"], timeout=5.0)
+        parsed = json.loads(raw) if raw.strip() else None
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
+async def toggle_nightlight(state: str = "toggle") -> dict[str, Any]:
+    """Toggle or set Omarchy nightlight screen temperature (toggle, on, off)."""
+    norm = state.strip().lower()
+    if norm not in {"toggle", "on", "off"}:
+        raise ValueError("state must be one of: toggle, on, off")
+
+    before = await _read_nightlight_status()
+    if before is not None and "enabled" in before:
+        currently_on = bool(before["enabled"])
+        if (norm == "on" and currently_on) or (norm == "off" and not currently_on):
+            return {"feature": "nightlight", "enabled": currently_on, "changed": False}
+
+    # Avoid piping stdout/stderr because `omarchy toggle nightlight` may spawn detached `hyprsunset`.
+    await _run_omarchy(["toggle", "nightlight"], capture_output=False)
+    after = await _read_nightlight_status()
+    result: dict[str, Any] = {"feature": "nightlight", "changed": True}
+    if after is not None and "enabled" in after:
+        result["enabled"] = bool(after["enabled"])
+    return result
 
 
 async def toggle_dnd() -> dict[str, Any]:
     """Toggle Omarchy notification silencing (Do Not Disturb)."""
-    output = await _run_omarchy(["toggle", "notification", "silencing"])
-    return {"feature": "notification_silencing", "output": output}
+    await _run_omarchy(["toggle", "notification", "silencing"], capture_output=False)
+    return {
+        "feature": "notification_silencing",
+        "toggled": True,
+        "note": "Do Not Disturb was toggled (Omarchy CLI does not report the resulting on/off state).",
+    }
 
 
 async def toggle_stay_awake(mode: str = "toggle") -> dict[str, Any]:
@@ -113,19 +149,17 @@ async def toggle_bar(state: str = "toggle") -> dict[str, Any]:
 async def toggle_window_gaps() -> dict[str, Any]:
     """Toggle Hyprland window gaps globally between zero gaps and default gaps."""
     output = await _run_omarchy(["hyprland", "window", "gaps", "toggle"])
-    return {"feature": "window_gaps", "output": output}
+    return {
+        "feature": "window_gaps",
+        "toggled": True,
+        "output": output,
+    }
 
 
-async def toggle_window_transparency(mode: str = "toggle") -> dict[str, Any]:
-    """Toggle or set focused window transparency (toggle, opaque, transparent, glassy)."""
-    norm = mode.strip().lower()
-    if norm == "toggle":
-        output = await _run_omarchy(["hyprland", "window", "transparency", "toggle"])
-    elif norm in {"opaque", "transparent", "glassy"}:
-        output = await _run_omarchy(["hyprland", "window", "transparency", norm])
-    else:
-        raise ValueError("mode must be one of: toggle, opaque, transparent, glassy")
-    return {"feature": "window_transparency", "mode": norm, "output": output}
+async def toggle_window_transparency() -> dict[str, Any]:
+    """Toggle transparency for the currently focused Hyprland window only."""
+    output = await _run_omarchy(["hyprland", "window", "transparency", "toggle"])
+    return {"feature": "window_transparency", "scope": "focused_window", "output": output}
 
 
 async def cycle_workspace_layout(layout: str | None = None) -> dict[str, Any]:
@@ -266,15 +300,24 @@ def register_omarchy_tools(registry: ToolRegistry) -> None:
     )
     registry.register(
         name="toggle_nightlight",
-        description="Toggle Omarchy nightlight (warm screen color temperature) on or off.",
-        parameters={"type": "object", "properties": {}},
+        description="Turn Omarchy nightlight (warm screen color temperature) on, off, or toggle it.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "state": {
+                    "type": "string",
+                    "enum": ["toggle", "on", "off"],
+                    "description": "Desired state ('on', 'off', or 'toggle').",
+                },
+            },
+        },
         handler=toggle_nightlight,
         risk=ToolRisk.ACTION,
         category="omarchy",
     )
     registry.register(
         name="toggle_dnd",
-        description="Toggle Omarchy Do Not Disturb (notification silencing) on or off.",
+        description="Toggle Omarchy Do Not Disturb (notification silencing). Note: pure toggle; current state is not queryable.",
         parameters={"type": "object", "properties": {}},
         handler=toggle_dnd,
         risk=ToolRisk.ACTION,
@@ -333,13 +376,8 @@ def register_omarchy_tools(registry: ToolRegistry) -> None:
     )
     registry.register(
         name="toggle_window_transparency",
-        description="Toggle or set window transparency mode (toggle, opaque, transparent, glassy).",
-        parameters={
-            "type": "object",
-            "properties": {
-                "mode": {"type": "string", "enum": ["toggle", "opaque", "transparent", "glassy"]},
-            },
-        },
+        description="Toggle transparency for the currently focused window only (does not affect other windows).",
+        parameters={"type": "object", "properties": {}},
         handler=toggle_window_transparency,
         risk=ToolRisk.ACTION,
         category="omarchy",

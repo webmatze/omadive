@@ -91,7 +91,7 @@ class ProviderConfig(BaseModel):
     # Local whisper.cpp (`whisper-cli`) settings
     whisper_bin: str = "whisper-cli"
     whisper_model: str | None = None
-    whisper_language: str = "auto"
+    whisper_language: str | None = None
     whisper_prompt: str = (
         "Omarchy, Hyprland, Workspace, Terminal, Browser, Firefox, Chromium, Theme, "
         "Catppuccin, Everforest, Gruvbox, Nord, Rose Pine, Kanagawa, Matte Black, "

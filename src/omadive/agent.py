@@ -255,7 +255,7 @@ class DesktopAgent:
         system_prompt = build_system_prompt(self.config.language)
         tools = self.registry.list_specs()
         executed_actions: list[dict[str, Any]] = []
-        dry_run = (self.config.safety.mode == "dry-run") if dry_run_override is None else bool(dry_run_override)
+        dry_run = (self.config.safety.mode == "dry-run") or bool(dry_run_override)
         allow_destructive = self.config.safety.allow_close_window or self.config.safety.mode == "permissive"
         max_steps = max(1, int(self.config.safety.max_steps))
         max_consecutive_errors = max(1, int(self.config.safety.max_consecutive_errors))
@@ -288,147 +288,59 @@ class DesktopAgent:
             )
             return res
 
-        for _ in range(self.config.provider.max_tool_rounds):
-            await self._emit(AgentEvent(state="thinking", detail="Processing command..."))
-            try:
-                turn = await self.llm.generate(
-                    system_prompt=system_prompt,
-                    messages=messages,
-                    tools=tools,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                await self._emit(AgentEvent(state="error", detail=str(exc), ok=False))
-                return _finalize(
-                    AgentRunResult(
-                        ok=False,
-                        actions=executed_actions,
-                        error=str(exc),
-                        transcript=transcript,
+        try:
+            for _ in range(self.config.provider.max_tool_rounds):
+                await self._emit(AgentEvent(state="thinking", detail="Processing command..."))
+                try:
+                    turn = await self.llm.generate(
+                        system_prompt=system_prompt,
+                        messages=messages,
+                        tools=tools,
                     )
-                )
-
-            if not turn.tool_calls:
-                reply = turn.text.strip()
-                is_noop = reply.upper() == "NOOP" or (not reply and not executed_actions)
-                if not is_noop and self.config.safety.notify_on_action and executed_actions:
-                    await self.registry.execute(
-                        "send_notification",
-                        {"title": "Omadive", "body": reply or f"Executed {len(executed_actions)} action(s)"},
-                    )
-                return _finalize(
-                    AgentRunResult(
-                        ok=True,
-                        reply="" if is_noop else reply,
-                        actions=executed_actions,
-                        noop=is_noop,
-                        transcript=transcript,
-                    )
-                )
-
-            messages.append(
-                Message(
-                    role="assistant",
-                    text=turn.text or None,
-                    tool_calls=turn.tool_calls,
-                    raw_content=turn.raw_content,
-                )
-            )
-
-            tool_responses: list[ToolResponse] = []
-            for tc in turn.tool_calls:
-                if total_steps >= max_steps:
-                    err = f"Safety circuit breaker: exceeded max_steps ({max_steps})."
-                    await self._emit(AgentEvent(state="error", detail=err, ok=False))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self._emit(AgentEvent(state="error", detail=str(exc), ok=False))
                     return _finalize(
                         AgentRunResult(
                             ok=False,
                             actions=executed_actions,
-                            error=err,
+                            error=str(exc),
                             transcript=transcript,
                         )
                     )
 
-                if tc.parse_error:
-                    result = ToolResult(
-                        ok=False,
-                        tool=tc.name,
-                        error=f"Refused to execute '{tc.name}' due to malformed arguments: {tc.parse_error}",
+                if not turn.tool_calls:
+                    reply = turn.text.strip()
+                    is_noop = reply.upper() == "NOOP" or (not reply and not executed_actions)
+                    if not is_noop and self.config.safety.notify_on_action and executed_actions:
+                        await self.registry.execute(
+                            "send_notification",
+                            {"title": "Omadive", "body": reply or f"Executed {len(executed_actions)} action(s)"},
+                        )
+                    return _finalize(
+                        AgentRunResult(
+                            ok=True,
+                            reply="" if is_noop else reply,
+                            actions=executed_actions,
+                            noop=is_noop,
+                            transcript=transcript,
+                        )
                     )
-                else:
-                    needs_confirm, reason = self._needs_confirmation(tc.name, dry_run=dry_run)
-                    if needs_confirm:
-                        if self.on_confirm is None:
-                            result = ToolResult(
-                                ok=False,
-                                tool=tc.name,
-                                error=(
-                                    f"Tool '{tc.name}' requires local confirmation, but no confirmation handler is active. "
-                                    "Run via daemon/interactive CLI or set safety.confirm_destructive = false."
-                                ),
-                            )
-                        else:
-                            spec = self.registry.get(tc.name)
-                            req = ConfirmationRequest(
-                                id=uuid.uuid4().hex[:8],
-                                tool=tc.name,
-                                arguments=dict(tc.arguments),
-                                risk=spec.risk.value if spec else "action",
-                                reason=reason,
-                                timeout_seconds=self.config.safety.confirm_timeout_seconds,
-                            )
-                            await self._emit(
-                                AgentEvent(
-                                    state="confirming",
-                                    detail=f"Confirm {tc.name}?",
-                                    tool=tc.name,
-                                )
-                            )
-                            approved = await self.on_confirm(req)
-                            if approved:
-                                await self._emit(
-                                    AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
-                                )
-                                result = await self.registry.execute(
-                                    tc.name,
-                                    tc.arguments,
-                                    dry_run=dry_run,
-                                    allow_destructive=allow_destructive,
-                                )
-                            else:
-                                result = ToolResult(
-                                    ok=False,
-                                    tool=tc.name,
-                                    error=f"Action '{tc.name}' was rejected or timed out at local confirmation gate.",
-                                )
-                    else:
-                        await self._emit(
-                            AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
-                        )
-                        result = await self.registry.execute(
-                            tc.name,
-                            tc.arguments,
-                            dry_run=dry_run,
-                            allow_destructive=allow_destructive,
-                        )
 
-                total_steps += 1
-                payload = result.to_dict()
-                executed_actions.append(payload)
-                tool_responses.append(
-                    ToolResponse(call_id=tc.id, name=tc.name, payload=payload)
+                messages.append(
+                    Message(
+                        role="assistant",
+                        text=turn.text or None,
+                        tool_calls=turn.tool_calls,
+                        raw_content=turn.raw_content,
+                    )
                 )
 
-                if result.ok:
-                    consecutive_errors = 0
-                else:
-                    consecutive_errors += 1
-                    if consecutive_errors >= max_consecutive_errors:
-                        err = (
-                            f"Safety circuit breaker: aborted after {consecutive_errors} consecutive tool failures "
-                            f"(last: {result.error})."
-                        )
+                tool_responses: list[ToolResponse] = []
+                for tc in turn.tool_calls:
+                    if total_steps >= max_steps:
+                        err = f"Safety circuit breaker: exceeded max_steps ({max_steps})."
                         await self._emit(AgentEvent(state="error", detail=err, ok=False))
                         return _finalize(
                             AgentRunResult(
@@ -439,7 +351,106 @@ class DesktopAgent:
                             )
                         )
 
-            messages.append(Message(role="tool", tool_responses=tool_responses))
+                    if tc.parse_error:
+                        result = ToolResult(
+                            ok=False,
+                            tool=tc.name,
+                            error=f"Refused to execute '{tc.name}' due to malformed arguments: {tc.parse_error}",
+                        )
+                    else:
+                        needs_confirm, reason = self._needs_confirmation(tc.name, dry_run=dry_run)
+                        if needs_confirm:
+                            if self.on_confirm is None:
+                                result = ToolResult(
+                                    ok=False,
+                                    tool=tc.name,
+                                    error=(
+                                        f"Tool '{tc.name}' requires local confirmation, but no confirmation handler is active. "
+                                        "Run via daemon/interactive CLI or set safety.confirm_destructive = false."
+                                    ),
+                                )
+                            else:
+                                spec = self.registry.get(tc.name)
+                                req = ConfirmationRequest(
+                                    id=uuid.uuid4().hex[:8],
+                                    tool=tc.name,
+                                    arguments=dict(tc.arguments),
+                                    risk=spec.risk.value if spec else "action",
+                                    reason=reason,
+                                    timeout_seconds=self.config.safety.confirm_timeout_seconds,
+                                )
+                                await self._emit(
+                                    AgentEvent(
+                                        state="confirming",
+                                        detail=f"Confirm {tc.name}?",
+                                        tool=tc.name,
+                                    )
+                                )
+                                approved = await self.on_confirm(req)
+                                if approved:
+                                    await self._emit(
+                                        AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
+                                    )
+                                    result = await self.registry.execute(
+                                        tc.name,
+                                        tc.arguments,
+                                        dry_run=dry_run,
+                                        allow_destructive=allow_destructive,
+                                    )
+                                else:
+                                    result = ToolResult(
+                                        ok=False,
+                                        tool=tc.name,
+                                        error=f"Action '{tc.name}' was rejected or timed out at local confirmation gate.",
+                                    )
+                        else:
+                            await self._emit(
+                                AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
+                            )
+                            result = await self.registry.execute(
+                                tc.name,
+                                tc.arguments,
+                                dry_run=dry_run,
+                                allow_destructive=allow_destructive,
+                            )
+
+                    total_steps += 1
+                    payload = result.to_dict()
+                    executed_actions.append(payload)
+                    tool_responses.append(
+                        ToolResponse(call_id=tc.id, name=tc.name, payload=payload)
+                    )
+
+                    if result.ok:
+                        consecutive_errors = 0
+                    else:
+                        consecutive_errors += 1
+                        if consecutive_errors >= max_consecutive_errors:
+                            err = (
+                                f"Safety circuit breaker: aborted after {consecutive_errors} consecutive tool failures "
+                                f"(last: {result.error})."
+                            )
+                            await self._emit(AgentEvent(state="error", detail=err, ok=False))
+                            return _finalize(
+                                AgentRunResult(
+                                    ok=False,
+                                    actions=executed_actions,
+                                    error=err,
+                                    transcript=transcript,
+                                )
+                            )
+
+                messages.append(Message(role="tool", tool_responses=tool_responses))
+        except asyncio.CancelledError:
+            _finalize(
+                AgentRunResult(
+                    ok=False,
+                    actions=executed_actions,
+                    error="Aborted",
+                    transcript=transcript,
+                )
+            )
+            raise
 
         return _finalize(
             AgentRunResult(
