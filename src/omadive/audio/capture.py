@@ -153,14 +153,15 @@ class SpeechSegmenter:
         return AudioEvent(kind="utterance", wav_bytes=wav, duration_ms=duration_ms)
 
 
-def build_capture_command(config: AudioConfig) -> list[str]:
+def build_capture_command(config: AudioConfig, *, sample_rate: int | None = None) -> list[str]:
     """Build the subprocess command for raw 16-bit PCM microphone capture."""
+    rate = sample_rate or config.sample_rate
     if config.backend == "parec":
         cmd = [
             "parec",
             "--raw",
             "--format=s16le",
-            f"--rate={config.sample_rate}",
+            f"--rate={rate}",
             f"--channels={config.channels}",
             "--latency-msec=40",
         ]
@@ -174,7 +175,7 @@ def build_capture_command(config: AudioConfig) -> list[str]:
         "--format",
         "s16",
         "--rate",
-        str(config.sample_rate),
+        str(rate),
         "--channels",
         str(config.channels),
     ]
@@ -182,6 +183,54 @@ def build_capture_command(config: AudioConfig) -> list[str]:
         cmd.extend(["--target", config.pw_target])
     cmd.append("-")
     return cmd
+
+
+async def stream_pipewire_pcm(
+    config: AudioConfig,
+    *,
+    sample_rate: int | None = None,
+    chunk_ms: int = 40,
+) -> AsyncIterator[bytes]:
+    """Continuously stream raw 16-bit signed LE PCM microphone chunks for full-duplex live sessions."""
+    rate = sample_rate or config.sample_rate
+    chunk_bytes = max(320, int(rate * config.channels * 2 * (chunk_ms / 1000.0)))
+    cmd = build_capture_command(config, sample_rate=rate)
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            f"{cmd[0]} not found. Ensure PipeWire (pipewire / pipewire-pulse) is installed."
+        ) from exc
+
+    assert proc.stdout is not None
+    try:
+        while True:
+            chunk = await proc.stdout.readexactly(chunk_bytes)
+            yield chunk
+    except asyncio.IncompleteReadError as exc:
+        if exc.partial:
+            yield exc.partial
+        stderr_out = b""
+        if proc.stderr is not None:
+            stderr_out = await proc.stderr.read()
+        rc = await proc.wait()
+        if rc not in (0, -15, -2) and stderr_out:
+            detail = stderr_out.decode(errors="replace").strip()
+            raise RuntimeError(f"{cmd[0]} exited ({rc}): {detail}") from None
+    finally:
+        if proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
 
 
 async def stream_pipewire_utterances(config: AudioConfig) -> AsyncIterator[AudioEvent]:

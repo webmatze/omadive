@@ -518,8 +518,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("ptt-stop", help="Stop Push-to-Talk recording and execute command (bind to key release)")
 
-    p_mode = sub.add_parser("mode", help="Switch live activation mode between 'ptt' (Push-to-Talk) and 'vad' (always-on)")
-    p_mode.add_argument("value", choices=["ptt", "vad"], help="Activation mode")
+    p_mode = sub.add_parser(
+        "mode",
+        help="Switch live activation mode between 'ptt' (Push-to-Talk), 'vad' (always-on), or 'live' (streaming)",
+    )
+    p_mode.add_argument("value", choices=["ptt", "vad", "live"], help="Activation mode")
 
     p_tts = sub.add_parser("tts", help="Toggle or set optional spoken replies via `omarchy voice say`")
     p_tts.add_argument("state", nargs="?", default="toggle", choices=["on", "off", "toggle"], help="TTS state")

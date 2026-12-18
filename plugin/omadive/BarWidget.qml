@@ -70,15 +70,17 @@ Ui.BarWidget {
     readonly property string iconGlyph: {
         if (daemonState === "confirming") return "󰀦";
         if (daemonState === "error") return "󰍭";
+        if (daemonState === "speaking") return "󰕾";
         if (daemonState === "thinking" || daemonState === "executing") return "󰔟";
-        if (daemonState === "recording" || daemonState === "speech" || daemonState === "listening" || daemonState === "armed") return "󰍬";
+        if (daemonState === "recording" || daemonState === "speech" || daemonState === "listening" || daemonState === "armed" || daemonState === "live") return "󰍬";
         return "󰍭";
     }
 
     readonly property color stateColor: {
         if (daemonState === "confirming") return "#fab387";
         if (daemonState === "error") return "#f38ba8";
-        if (daemonState === "recording" || daemonState === "speech") return "#a6e3a1";
+        if (daemonState === "speaking") return "#cba6f7";
+        if (daemonState === "recording" || daemonState === "speech" || daemonState === "live") return "#a6e3a1";
         if (daemonState === "thinking" || daemonState === "executing") return "#f9e2af";
         return accentCol;
     }
@@ -566,10 +568,10 @@ Ui.BarWidget {
                     }
                 }
 
-                // Activation Mode (PTT / VAD) + Spoken Replies (TTS)
+                // Activation Mode (PTT / VAD / Live) + Spoken Replies (TTS)
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 6
+                    spacing: 5
 
                     Rectangle {
                         Layout.fillWidth: true
@@ -579,7 +581,7 @@ Ui.BarWidget {
 
                         Text {
                             anchors.centerIn: parent
-                            text: "Push-to-Talk"
+                            text: "PTT"
                             color: root.daemonMode === "ptt" ? "#11111b" : root.textPrimary
                             font.pixelSize: 11
                             font.bold: root.daemonMode === "ptt"
@@ -600,7 +602,7 @@ Ui.BarWidget {
 
                         Text {
                             anchors.centerIn: parent
-                            text: "Always-On VAD"
+                            text: "VAD"
                             color: root.daemonMode === "vad" ? "#11111b" : root.textPrimary
                             font.pixelSize: 11
                             font.bold: root.daemonMode === "vad"
@@ -614,7 +616,28 @@ Ui.BarWidget {
                     }
 
                     Rectangle {
-                        implicitWidth: ttsLabel.implicitWidth + 16
+                        Layout.fillWidth: true
+                        implicitHeight: 28
+                        radius: 6
+                        color: root.daemonMode === "live" ? "#a6e3a1" : root.surfaceAlt
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "Live"
+                            color: root.daemonMode === "live" ? "#11111b" : root.textPrimary
+                            font.pixelSize: 11
+                            font.bold: root.daemonMode === "live"
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.runCliAction(["mode", "live"])
+                        }
+                    }
+
+                    Rectangle {
+                        implicitWidth: ttsLabel.implicitWidth + 14
                         implicitHeight: 28
                         radius: 6
                         color: root.speakReplies ? "#cba6f7" : root.surfaceAlt

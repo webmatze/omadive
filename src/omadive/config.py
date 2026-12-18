@@ -26,8 +26,8 @@ def default_socket_path() -> Path:
 class AudioConfig(BaseModel):
     """PipeWire audio capture, Push-to-Talk, and speech endpointing configuration."""
 
-    # Activation mode: "ptt" (Push-to-Talk, default) or "vad" (continuous voice detection)
-    activation_mode: Literal["ptt", "vad"] = "ptt"
+    # Activation mode: "ptt" (Push-to-Talk, default), "vad" (always-on), or "live" (full-duplex streaming)
+    activation_mode: Literal["ptt", "vad", "live"] = "ptt"
     sample_rate: int = 16000
     channels: int = 1
     frame_ms: int = 20
@@ -105,6 +105,10 @@ class ProviderConfig(BaseModel):
     stt_model: str = "whisper-1"
     # Optional capability override (None = auto: False for omarchy text models, True for multimodal APIs)
     supports_vision: bool | None = None
+    # Real-time bidirectional voice streaming (`omadive mode live`) settings
+    live_model: str | None = None
+    live_voice: str = "alloy"
+    live_audio_output: bool = True
     extra_headers: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -271,6 +275,12 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.provider.whisper_no_gpu = _parse_bool_env(env_whisper_no_gpu)
     if env_vision := os.environ.get("OMADIVE_SUPPORTS_VISION"):
         cfg.provider.supports_vision = _parse_bool_env(env_vision)
+    if env_live_model := os.environ.get("OMADIVE_LIVE_MODEL"):
+        cfg.provider.live_model = env_live_model.strip()
+    if env_live_voice := os.environ.get("OMADIVE_LIVE_VOICE"):
+        cfg.provider.live_voice = env_live_voice.strip()
+    if env_live_audio := os.environ.get("OMADIVE_LIVE_AUDIO_OUTPUT"):
+        cfg.provider.live_audio_output = _parse_bool_env(env_live_audio)
     if env_lang := os.environ.get("OMADIVE_LANGUAGE"):
         cfg.language = env_lang.strip()
     if env_safety := os.environ.get("OMADIVE_SAFETY_MODE"):
