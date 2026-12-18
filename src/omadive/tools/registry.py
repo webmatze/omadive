@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
+import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -59,12 +62,26 @@ class ToolResult:
         return payload
 
 
+def _kill_process_group(proc: asyncio.subprocess.Process) -> None:
+    """Terminate an entire subprocess session group so wrapper children cannot outlive timeout/cancel."""
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        return
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    with contextlib.suppress(ProcessLookupError, OSError):
+        proc.kill()
+
+
 async def run_subprocess(
     cmd: list[str],
     *,
     input_bytes: bytes | None = None,
     timeout: float = 10.0,
     capture_output: bool = True,
+    cwd: str | None = None,
 ) -> tuple[int, str, str]:
     """Run an external command asynchronously and return (returncode, stdout, stderr).
 
@@ -77,6 +94,8 @@ async def run_subprocess(
             stdin=asyncio.subprocess.PIPE if input_bytes is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL,
+            cwd=cwd,
+            start_new_session=True,
         )
     except FileNotFoundError:
         return 127, "", f"Command not found: {cmd[0]}"
@@ -99,11 +118,11 @@ async def run_subprocess(
         rc = await asyncio.wait_for(proc.wait(), timeout=timeout)
         return rc, "", ""
     except asyncio.CancelledError:
-        proc.kill()
+        _kill_process_group(proc)
         await proc.wait()
         raise
     except TimeoutError:
-        proc.kill()
+        _kill_process_group(proc)
         await proc.wait()
         return 124, "", f"Command timed out after {timeout}s: {' '.join(cmd)}"
 
