@@ -246,7 +246,7 @@ speak_replies = false   # Optional spoken confirmations via `omarchy voice say`
 # tts_voice = "woman"   # Optional Omarchy voice name (`omarchy voice voice --list`)
 audit_max_bytes = 5242880
 audit_backup_count = 3
-coding_agent = "auto"   # "auto" | "omarchy" | "claude" | "codex" | "opencode" | "gemini" | "agy"
+coding_agent = "auto"   # "auto" (prefers direct CLIs) | "claude" | "codex" | "opencode" | "gemini" | "agy" | "omarchy" (uses Omarchy launcher auto-approve)
 
 [fast_path]
 enabled = true          # <30ms local pre-router (0 LLM tokens for common commands)

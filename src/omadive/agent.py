@@ -16,7 +16,7 @@ from omadive.audit import AuditLogger
 from omadive.config import OmadiveConfig
 from omadive.fast_path import FastPathMatch, FastPathRouter
 from omadive.providers.base import LLMProvider, Message, STTProvider, ToolResponse
-from omadive.tools.coding import set_default_coding_agent
+from omadive.tools.coding import resolve_handoff_target, set_default_coding_agent
 from omadive.tools.pointer import is_preview_only_mode, resolve_target_coordinates
 from omadive.tools.registry import ToolRegistry, ToolResult, ToolRisk
 
@@ -238,6 +238,21 @@ class DesktopAgent:
             )
 
         spec = self.registry.get(tool_name)
+        # Pin coding handoff directory + resolved agent ONCE before confirmation so the user sees
+        # the exact target repo & CLI and switching terminals to run `omadive confirm` cannot retarget it.
+        if tool_name == "handoff_coding_task":
+            try:
+                resolved_agent, _, resolved_dir, dir_src = await resolve_handoff_target(
+                    agent=str(exec_args.get("agent", "auto")),
+                    directory=exec_args.get("directory") if isinstance(exec_args.get("directory"), str) else None,
+                    mode=str(exec_args.get("mode", "interactive")),
+                )
+            except Exception as exc:
+                return ToolResult(ok=False, tool=tool_name, error=str(exc))
+            exec_args["agent"] = resolved_agent
+            exec_args["directory"] = str(resolved_dir)
+            reason = f"{reason} Target: {resolved_agent} in {resolved_dir} ({dir_src})."
+
         # Pin pointer coordinates to absolute logical layout ONCE before confirmation
         # so focus changes while confirming cannot redirect the approved click/drag.
         if tool_name in {"click_at", "drag_mouse"}:

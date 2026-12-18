@@ -301,7 +301,14 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
     if env_audit_max := os.environ.get("OMADIVE_AUDIT_MAX_BYTES"):
         cfg.safety.audit_max_bytes = max(0, int(env_audit_max.strip()))
     if env_coding_agent := os.environ.get("OMADIVE_CODING_AGENT"):
-        cfg.safety.coding_agent = env_coding_agent.strip().lower()  # type: ignore[assignment]
+        norm_ca = env_coding_agent.strip().lower()
+        allowed_ca = {"auto", "claude", "codex", "opencode", "gemini", "agy", "omarchy"}
+        if norm_ca not in allowed_ca:
+            raise ValueError(
+                f"Invalid OMADIVE_CODING_AGENT='{env_coding_agent}'. "
+                f"Expected one of: {', '.join(sorted(allowed_ca))}."
+            )
+        cfg.safety.coding_agent = norm_ca  # type: ignore[assignment]
     if env_mem := os.environ.get("OMADIVE_MEMORY_TURNS"):
         cfg.memory.max_turns = max(0, int(env_mem.strip()))
     if env_fp := os.environ.get("OMADIVE_FAST_PATH"):

@@ -135,7 +135,7 @@ Instead of trying to edit code with mouse clicks, Omadive can hand off engineeri
 
 | Voice Command | Action |
 |---|---|
-| *"Hand off to my coding agent: fix the failing unit tests."* | Detects the active project directory and launches `omarchy agent prompt` (or your configured agent) after local confirmation (`handoff_coding_task`) |
+| *"Hand off to my coding agent: fix the failing unit tests."* | Detects the active project directory and launches your configured coding CLI (`claude`/`codex`/`opencode`/`gemini`/`agy`, or `omarchy` if opted in) after pinning target repo & agent for local confirmation (`handoff_coding_task`) |
 | *"Ask Claude Code to refactor the config loader."* | Launches Claude Code interactively in the active project directory (`agent: "claude"`) |
 | *"Have Codex review the uncommitted git diff and summarize it."* | Runs `codex exec` in print mode and returns a concise summary (`agent: "codex"`, `mode: "print"`) |
 | *"Ask OpenCode to add type annotations to parser.py."* | Delegates the task to OpenCode in the detected project root (`agent: "opencode"`) |

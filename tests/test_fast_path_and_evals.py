@@ -323,7 +323,7 @@ def test_all_registered_tools_have_valid_cross_provider_schemas() -> None:
         assert "properties" in spec.parameters
         assert spec.category in {"hyprland", "input", "system", "omarchy", "vision", "pointer", "coding"}
 
-    # Every provider schema converter must accept the full 45-tool registry cleanly
+    # Every provider schema converter must accept the full tool registry cleanly
     gem_tools = tool_specs_to_gemini_tools(specs)
     oai_tools = tool_specs_to_openai_tools(specs)
     anth_tools = tool_specs_to_anthropic_tools(specs)

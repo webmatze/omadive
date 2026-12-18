@@ -7,6 +7,7 @@ import contextlib
 import os
 import shutil
 import subprocess
+import threading
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -14,8 +15,19 @@ from typing import Any
 from omadive.tools.hyprland import hyprctl_json
 from omadive.tools.registry import ToolRegistry, ToolRisk, run_subprocess
 
+# Direct CLIs come first in `auto` order so default handoffs preserve each CLI's normal
+# interactive permission prompts. `omarchy` (`omarchy agent prompt`) is explicitly opt-in
+# or last-resort fallback because Omarchy's launcher enables auto-approve flags.
 SUPPORTED_CODING_AGENTS: tuple[str, ...] = (
+    "claude",
+    "codex",
+    "opencode",
+    "gemini",
+    "agy",
     "omarchy",
+)
+
+PRINT_CAPABLE_AGENTS: tuple[str, ...] = (
     "claude",
     "codex",
     "opencode",
@@ -40,6 +52,7 @@ _TERMINAL_CLASSES: frozenset[str] = frozenset(
 )
 
 _MAX_OUTPUT_CHARS = 4000
+_INTERACTIVE_HEALTH_DELAY = 0.25
 _default_coding_agent: str = "auto"
 
 
@@ -93,7 +106,11 @@ def _read_proc_cwd(pid: int, *, proc_root: Path = Path("/proc")) -> Path | None:
 
 
 def detect_pid_project_dir(pid: int, *, proc_root: Path = Path("/proc")) -> Path | None:
-    """Inspect a window PID and its foreground child processes to find the active project directory."""
+    """Inspect a window PID and its foreground child processes to find the active project directory.
+
+    Raises ``ValueError`` if a single-process terminal (shared PID across multiple windows/tabs)
+    contains children in multiple distinct git repositories, so Omadive never picks an arbitrary repo.
+    """
     if pid <= 0:
         return None
 
@@ -112,11 +129,10 @@ def detect_pid_project_dir(pid: int, *, proc_root: Path = Path("/proc")) -> Path
                 queue.append((child, depth + 1))
                 ordered_by_depth.append((depth + 1, child))
 
-    # Prefer deepest child with a git repository root; otherwise deepest non-home directory; else deepest valid CWD
     ordered_by_depth.sort(key=lambda pair: pair[0], reverse=True)
     home = Path.home().resolve()
-    fallback_non_home: Path | None = None
-    fallback_any: Path | None = None
+    git_roots: list[Path] = []
+    non_home_dirs: list[Path] = []
 
     for _depth, candidate_pid in ordered_by_depth:
         cwd = _read_proc_cwd(candidate_pid, proc_root=proc_root)
@@ -124,17 +140,37 @@ def detect_pid_project_dir(pid: int, *, proc_root: Path = Path("/proc")) -> Path
             continue
         resolved = cwd.resolve()
         if git_root := _find_git_root(resolved):
-            return git_root
-        if fallback_non_home is None and resolved != home and resolved != Path("/"):
-            fallback_non_home = resolved
-        if fallback_any is None:
-            fallback_any = resolved
+            if git_root not in git_roots:
+                git_roots.append(git_root)
+        elif resolved != home and resolved != Path("/"):
+            if resolved not in non_home_dirs:
+                non_home_dirs.append(resolved)
 
-    return fallback_non_home or fallback_any
+    if len(git_roots) > 1:
+        names = ", ".join(str(p) for p in git_roots[:4])
+        raise ValueError(
+            f"Multiple active git repositories detected in this terminal process ({names}). "
+            "Specify 'directory' explicitly."
+        )
+    if len(git_roots) == 1:
+        return git_roots[0]
+    if len(non_home_dirs) == 1:
+        return non_home_dirs[0]
+    if len(non_home_dirs) > 1:
+        names = ", ".join(str(p) for p in non_home_dirs[:4])
+        raise ValueError(
+            f"Multiple active directories detected in this terminal process ({names}). "
+            "Specify 'directory' explicitly."
+        )
+    return None
 
 
 async def detect_active_project_dir(*, proc_root: Path = Path("/proc")) -> tuple[Path, str]:
-    """Detect the active project directory from Hyprland's active window or open terminal on the active workspace."""
+    """Detect the active project directory from Hyprland's active window or a terminal on the SAME workspace.
+
+    Never falls back to unrelated workspaces or `$HOME` — raises ``ValueError`` if no unambiguous
+    project directory can be identified so the user or caller must pass ``directory`` explicitly.
+    """
     try:
         active_win = await hyprctl_json("activewindow")
     except Exception:
@@ -154,40 +190,57 @@ async def detect_active_project_dir(*, proc_root: Path = Path("/proc")) -> tuple
             ):
                 return detected, f"active_window:{active_win.get('class', 'unknown')}"
 
-    # If focused window isn't a terminal/repo (e.g., browser docs), check terminals on the active workspace
-    try:
-        clients = await hyprctl_json("clients") or []
-    except Exception:
-        clients = []
+    # Only inspect terminals on the SAME active workspace (never jump to unrelated workspaces)
+    if active_ws_id is not None:
+        try:
+            clients = await hyprctl_json("clients") or []
+        except Exception:
+            clients = []
 
-    if isinstance(clients, list):
-        candidates = [
-            c
-            for c in clients
-            if isinstance(c, dict)
-            and str(c.get("class", "")).lower() in _TERMINAL_CLASSES
-            and isinstance(c.get("pid"), int)
-            and c["pid"] > 0
-        ]
-        # Prefer terminals on the active workspace first
-        if active_ws_id is not None:
-            candidates.sort(key=lambda c: 0 if (c.get("workspace") or {}).get("id") == active_ws_id else 1)
-        for client in candidates:
-            detected = detect_pid_project_dir(int(client["pid"]), proc_root=proc_root)
-            if detected is not None:
-                return detected, f"terminal_window:{client.get('class', 'terminal')}"
+        if isinstance(clients, list):
+            same_ws_terminals = [
+                c
+                for c in clients
+                if isinstance(c, dict)
+                and str(c.get("class", "")).lower() in _TERMINAL_CLASSES
+                and (c.get("workspace") or {}).get("id") == active_ws_id
+                and isinstance(c.get("pid"), int)
+                and c["pid"] > 0
+            ]
+            found: list[tuple[Path, str]] = []
+            seen_paths: set[Path] = set()
+            for client in same_ws_terminals:
+                detected = detect_pid_project_dir(int(client["pid"]), proc_root=proc_root)
+                if detected is not None and detected not in seen_paths:
+                    seen_paths.add(detected)
+                    found.append((detected, f"terminal_window:{client.get('class', 'terminal')}"))
+            if len(found) == 1:
+                return found[0]
+            if len(found) > 1:
+                names = ", ".join(str(p) for p, _ in found[:4])
+                raise ValueError(
+                    f"Multiple project terminals are open on workspace {active_ws_id} ({names}). "
+                    "Specify 'directory' explicitly."
+                )
 
-    cwd = Path.cwd().resolve()
-    return (_find_git_root(cwd) or cwd), "fallback_cwd"
+    raise ValueError(
+        "Could not detect an active project directory on the current workspace. "
+        "Focus a project terminal or specify 'directory' explicitly."
+    )
 
 
-def resolve_coding_agent(preferred: str | None = None) -> tuple[str, str]:
+def resolve_coding_agent(preferred: str | None = None, *, mode: str = "interactive") -> tuple[str, str]:
     """Resolve an allowlisted coding agent name to `(agent_name, binary_path)`."""
+    norm_mode = mode.strip().lower()
+    if norm_mode not in {"interactive", "print"}:
+        raise ValueError("mode must be 'interactive' or 'print'.")
+
     explicit = (preferred or "").strip().lower()
     if explicit and explicit != "auto":
         raw = explicit
     else:
         raw = (os.environ.get("OMADIVE_CODING_AGENT") or _default_coding_agent or "auto").strip().lower()
+
     aliases = {
         "claude code": "claude",
         "claude-code": "claude",
@@ -203,22 +256,67 @@ def resolve_coding_agent(preferred: str | None = None) -> tuple[str, str]:
     if norm != "auto":
         if norm not in SUPPORTED_CODING_AGENTS:
             raise ValueError(
-                f"Unsupported coding agent '{preferred}'. "
+                f"Unsupported coding agent '{raw}'. "
                 f"Allowed agents: auto, {', '.join(SUPPORTED_CODING_AGENTS)}."
+            )
+        if norm_mode == "print" and norm not in PRINT_CAPABLE_AGENTS:
+            raise ValueError(
+                f"Coding agent '{norm}' only supports mode='interactive'. "
+                f"Use one of {', '.join(PRINT_CAPABLE_AGENTS)} for mode='print'."
             )
         binary = shutil.which(norm)
         if not binary:
             raise RuntimeError(f"Coding agent '{norm}' was not found on PATH.")
         return norm, binary
 
-    for candidate in SUPPORTED_CODING_AGENTS:
+    candidates = PRINT_CAPABLE_AGENTS if norm_mode == "print" else SUPPORTED_CODING_AGENTS
+    for candidate in candidates:
         if binary := shutil.which(candidate):
             return candidate, binary
 
     raise RuntimeError(
-        "No supported coding agent CLI found on PATH "
-        f"(checked: {', '.join(SUPPORTED_CODING_AGENTS)})."
+        f"No supported coding agent CLI found on PATH for mode='{norm_mode}' "
+        f"(checked: {', '.join(candidates)})."
     )
+
+
+async def resolve_handoff_target(
+    *,
+    agent: str = "auto",
+    directory: str | None = None,
+    mode: str = "interactive",
+    proc_root: Path = Path("/proc"),
+) -> tuple[str, str, Path, str]:
+    """Resolve `(agent_name, binary, project_dir, dir_source)` BEFORE confirmation so the gate pins the exact target."""
+    if directory is not None and directory.strip():
+        if "\x00" in directory:
+            raise ValueError("Directory path must not contain null bytes.")
+        project_dir = Path(directory.strip()).expanduser().resolve()
+        if not project_dir.is_dir():
+            raise ValueError(f"Target project directory does not exist: {project_dir}")
+        dir_source = "explicit"
+    else:
+        project_dir, dir_source = await detect_active_project_dir(proc_root=proc_root)
+
+    agent_name, binary = resolve_coding_agent(agent, mode=mode)
+    return agent_name, binary, project_dir, dir_source
+
+
+def _agent_interactive_argv(agent_name: str, binary: str, clean_task: str) -> list[str]:
+    """Return the per-agent interactive invocation that prevents subcommand or flag misparsing."""
+    if agent_name == "claude":
+        return [binary, "--", clean_task]
+    if agent_name == "codex":
+        return [binary, "--", clean_task]
+    if agent_name == "opencode":
+        return [binary, "--prompt", clean_task]
+    if agent_name == "gemini":
+        return [binary, "-i", clean_task]
+    if agent_name == "agy":
+        return [binary, "--prompt-interactive", clean_task]
+    if agent_name == "omarchy":
+        return [binary, "agent", "prompt", clean_task]
+    raise ValueError(f"Unsupported coding agent '{agent_name}'.")
 
 
 def build_coding_command(
@@ -234,7 +332,7 @@ def build_coding_command(
         raise ValueError("Task prompt must not be empty.")
     if "\x00" in clean_task:
         raise ValueError("Task prompt must not contain null bytes.")
-    # Prevent any coding CLI from parsing a prompt starting with '-' as a CLI flag (e.g. --dangerously-skip-permissions)
+    # Guard against leading '-' even for flags that accept arbitrary text values
     if clean_task.startswith("-"):
         clean_task = f"Task: {clean_task}"
 
@@ -243,9 +341,10 @@ def build_coding_command(
         raise ValueError("mode must be 'interactive' or 'print'.")
 
     if norm_mode == "interactive":
+        agent_argv = _agent_interactive_argv(agent_name, binary, clean_task)
         if agent_name == "omarchy":
-            # `omarchy agent prompt <task>` natively opens the user's default coding agent in a terminal
-            return [binary, "agent", "prompt", clean_task]
+            # `omarchy agent prompt` natively opens a terminal window
+            return agent_argv
         term = shutil.which("xdg-terminal-exec")
         if not term:
             for fallback_term in ("ghostty", "alacritty", "kitty", "foot", "wezterm"):
@@ -259,25 +358,28 @@ def build_coding_command(
             )
         term_base = Path(term).name.lower()
         if term_base == "xdg-terminal-exec":
-            return [term, binary, clean_task]
+            return [term, *agent_argv]
         if term_base in {"ghostty", "alacritty", "foot"}:
-            return [term, "-e", binary, clean_task]
+            return [term, "-e", *agent_argv]
         if term_base == "wezterm":
-            return [term, "start", "--", binary, clean_task]
-        return [term, binary, clean_task]
+            return [term, "start", "--", *agent_argv]
+        return [term, *agent_argv]
 
     # Non-interactive print/headless mode
     if agent_name == "claude":
-        return [binary, "-p", clean_task]
+        return [binary, "-p", "--", clean_task]
     if agent_name == "codex":
-        return [binary, "exec", clean_task]
+        return [binary, "exec", "--", clean_task]
     if agent_name == "opencode":
-        return [binary, "run", clean_task]
+        return [binary, "run", "--", clean_task]
     if agent_name == "gemini":
         return [binary, "-p", clean_task]
-    if agent_name == "omarchy":
-        return [binary, "agent", "prompt", "--inline", clean_task]
-    raise ValueError(f"Coding agent '{agent_name}' only supports mode='interactive'.")
+    if agent_name == "agy":
+        return [binary, "--print", clean_task]
+    raise ValueError(
+        f"Coding agent '{agent_name}' only supports mode='interactive'. "
+        f"Use one of {', '.join(PRINT_CAPABLE_AGENTS)} for mode='print'."
+    )
 
 
 async def _emit_osd(message: str) -> None:
@@ -297,6 +399,15 @@ async def _emit_osd(message: str) -> None:
         await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
+def _reap_popen_in_background(proc: subprocess.Popen[bytes]) -> None:
+    """Reap a detached interactive child in a daemon thread (zero zombies in daemon, zero loop warnings in CLI)."""
+    def _wait() -> None:
+        with contextlib.suppress(Exception):
+            proc.wait()
+
+    threading.Thread(target=_wait, name=f"omadive-reap-{proc.pid}", daemon=True).start()
+
+
 async def handoff_coding_task(
     task: str,
     *,
@@ -305,18 +416,12 @@ async def handoff_coding_task(
     mode: str = "interactive",
     timeout_seconds: float = 120.0,
 ) -> dict[str, Any]:
-    """Hand off a coding or repository task to a local AI coding agent (Claude Code, Codex, OpenCode, Gemini CLI, or Omarchy Agent)."""
-    if directory is not None and directory.strip():
-        if "\x00" in directory:
-            raise ValueError("Directory path must not contain null bytes.")
-        project_dir = Path(directory.strip()).expanduser().resolve()
-        if not project_dir.is_dir():
-            raise ValueError(f"Target project directory does not exist: {project_dir}")
-        dir_source = "explicit"
-    else:
-        project_dir, dir_source = await detect_active_project_dir()
-
-    agent_name, binary = resolve_coding_agent(agent)
+    """Hand off a coding or repository task to a local AI coding agent."""
+    agent_name, binary, project_dir, dir_source = await resolve_handoff_target(
+        agent=agent,
+        directory=directory,
+        mode=mode,
+    )
     cmd = build_coding_command(agent_name, binary, task, mode=mode)
     norm_mode = mode.strip().lower()
 
@@ -329,9 +434,40 @@ async def handoff_coding_task(
             cwd=str(project_dir),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             start_new_session=True,
         )
+        # Brief health check so immediate launch failures (missing agent, bad terminal, config error) surface cleanly
+        deadline = asyncio.get_running_loop().time() + _INTERACTIVE_HEALTH_DELAY
+        rc = proc.poll()
+        while rc is None and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.025)
+            rc = proc.poll()
+
+        if rc is None:
+            if proc.stderr is not None:
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
+            _reap_popen_in_background(proc)
+            return {
+                "agent": agent_name,
+                "mode": "interactive",
+                "directory": str(project_dir),
+                "directory_source": dir_source,
+                "pid": proc.pid,
+                "status": "launched",
+            }
+
+        stderr_text = ""
+        if proc.stderr is not None:
+            try:
+                stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()[:_MAX_OUTPUT_CHARS]
+            finally:
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
+        if rc != 0:
+            await _emit_osd(f"Handoff failed ({agent_name}, exit {rc})")
+            raise RuntimeError(stderr_text or f"{agent_name} launcher exited immediately with code {rc}")
         return {
             "agent": agent_name,
             "mode": "interactive",
@@ -345,7 +481,8 @@ async def handoff_coding_task(
     rc, stdout, stderr = await run_subprocess(cmd, cwd=str(project_dir), timeout=clamped_timeout)
     if rc != 0:
         await _emit_osd(f"Coding task failed ({agent_name}, exit {rc})")
-        raise RuntimeError(stderr or stdout or f"{agent_name} exited with code {rc}")
+        err_msg = (stderr or stdout or f"{agent_name} exited with code {rc}")[:_MAX_OUTPUT_CHARS]
+        raise RuntimeError(err_msg)
 
     await _emit_osd(f"Coding task finished ({agent_name} in {project_dir.name})")
     return {
@@ -365,8 +502,10 @@ def register_coding_tools(registry: ToolRegistry) -> None:
         name="handoff_coding_task",
         description=(
             "Hand off a software engineering, debugging, refactoring, git, or repository task directly to a local AI "
-            "coding agent (omarchy agent, Claude Code, Codex, OpenCode, Gemini CLI, or agy) in the active project "
-            "directory instead of manipulating an editor with mouse clicks. Requires local confirmation in standard mode."
+            "coding agent (Claude Code, Codex, OpenCode, Gemini CLI, agy, or omarchy agent) in the active project "
+            "directory instead of manipulating an editor with mouse clicks. Requires local confirmation in standard "
+            "mode; target directory and resolved agent are pinned before approval. Note: explicit agent='omarchy' "
+            "uses Omarchy's default agent launcher (which enables auto-approve flags) and supports interactive mode only."
         ),
         parameters={
             "type": "object",
@@ -378,11 +517,14 @@ def register_coding_tools(registry: ToolRegistry) -> None:
                 "agent": {
                     "type": "string",
                     "enum": ["auto", *SUPPORTED_CODING_AGENTS],
-                    "description": "Coding agent CLI to use (default 'auto' picks omarchy agent / claude / codex / opencode / gemini / agy).",
+                    "description": (
+                        "Coding agent CLI to use (default 'auto' prefers direct CLIs claude/codex/opencode/gemini/agy "
+                        "with normal interactive permissions before falling back to omarchy)."
+                    ),
                 },
                 "directory": {
                     "type": "string",
-                    "description": "Optional target project directory path. If omitted, automatically detects the active terminal/git project on Hyprland.",
+                    "description": "Optional target project directory path. If omitted, detects the unambiguous active project on the current Hyprland workspace.",
                 },
                 "mode": {
                     "type": "string",

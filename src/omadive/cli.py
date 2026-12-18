@@ -697,6 +697,9 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             raise SystemExit(1) from exc
+        from omadive.tools.coding import set_default_coding_agent
+
+        set_default_coding_agent(config.safety.coding_agent)
         dry_run = config.safety.mode == "dry-run"
         allow_destructive = bool(args.allow_destructive) or config.safety.mode == "permissive"
         blocked_tools: set[str] = set()
