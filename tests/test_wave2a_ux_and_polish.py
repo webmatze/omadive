@@ -420,7 +420,7 @@ async def test_daemon_tts_real_subprocess_group_kill_and_vad_echo_suppression(
             if stat_path.is_file() and " Z " in stat_path.read_text(encoding="utf-8", errors="replace"):
                 child_gone = True
                 break
-        except ProcessLookupError:
+        except (ProcessLookupError, FileNotFoundError):
             child_gone = True
             break
         await asyncio.sleep(0.05)
