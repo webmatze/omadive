@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
@@ -19,7 +20,9 @@ Ui.BarWidget {
     property bool active: false
     property string daemonState: "stopped"
     property string daemonMode: "ptt"
+    property string activeProvider: ""
     property string providerLabel: ""
+    property bool speakReplies: false
     property string detailText: "Omadive (click to start)"
     property string lastReply: ""
     property string lastAction: ""
@@ -27,6 +30,12 @@ Ui.BarWidget {
     property string pendingTool: ""
     property string pendingReason: ""
     property string pendingConfirmationId: ""
+
+    // Quick-settings popup state
+    property bool popupOpen: false
+    property string popupError: ""
+    property var recentHistory: []
+    property string historyBuffer: ""
 
     // Click-through visual target overlay state (Phase 2B)
     property bool overlayVisible: false
@@ -39,8 +48,24 @@ Ui.BarWidget {
     property string overlayKind: "click"
 
     readonly property bool overlayMatchesScreen: !overlayMonitor || !root.screen || !root.screen.name || root.screen.name === overlayMonitor
-
     readonly property bool isConfirming: daemonState === "confirming"
+
+    // Omarchy shell theme-aware palette (adapts to dark & light themes via Commons.Color)
+    readonly property color surfaceBg: (Commons.Color && Commons.Color.popups && Commons.Color.popups.background) ? Commons.Color.popups.background : "#f01e1e2e"
+    readonly property color borderCol: (Commons.Color && Commons.Color.popups && Commons.Color.popups.border) ? Commons.Color.popups.border : "#45475a"
+    readonly property color textPrimary: (Commons.Color && Commons.Color.popups && Commons.Color.popups.text) ? Commons.Color.popups.text : "#cdd6f4"
+    readonly property color surfaceAlt: Qt.rgba(textPrimary.r, textPrimary.g, textPrimary.b, 0.08)
+    readonly property color textMuted: Qt.rgba(textPrimary.r, textPrimary.g, textPrimary.b, 0.68)
+    readonly property color accentCol: (Commons.Color && Commons.Color.accent) ? Commons.Color.accent : "#89b4fa"
+
+    readonly property var providerOptions: [
+        { id: "gemini", label: "Gemini" },
+        { id: "omarchy", label: "Omarchy" },
+        { id: "ollama", label: "Ollama" },
+        { id: "openai", label: "OpenAI" },
+        { id: "anthropic", label: "Anthropic" },
+        { id: "openrouter", label: "OpenRouter" }
+    ]
 
     readonly property string iconGlyph: {
         if (daemonState === "confirming") return "󰀦";
@@ -55,19 +80,20 @@ Ui.BarWidget {
         if (daemonState === "error") return "#f38ba8";
         if (daemonState === "recording" || daemonState === "speech") return "#a6e3a1";
         if (daemonState === "thinking" || daemonState === "executing") return "#f9e2af";
-        return "#89b4fa";
+        return accentCol;
     }
 
     readonly property color overlayColor: {
         if (overlayKind === "preview") return "#f9e2af";
         if (overlayKind === "drag") return "#cba6f7";
-        return "#89b4fa";
+        return accentCol;
     }
 
     readonly property string tooltipBody: {
         var modeTag = daemonMode ? (" [" + daemonMode.toUpperCase() + "]") : "";
         var lines = ["Omadive Voice Control" + modeTag + " — " + daemonState];
         if (providerLabel) lines.push("Provider: " + providerLabel);
+        if (speakReplies) lines.push("Spoken replies: ON");
         if (isConfirming && pendingTool) {
             lines.push("Pending confirmation: " + pendingTool);
             if (pendingReason) lines.push(pendingReason);
@@ -80,21 +106,44 @@ Ui.BarWidget {
         if (lastAction) lines.push("Last action: " + lastAction);
         if (lastReply) lines.push("Reply: " + lastReply);
         if (lastError) lines.push("Error: " + lastError);
-        lines.push("Left click: On/Off | Right click: Stop");
+        lines.push("Left click: On/Off | Right click: Quick Settings | Middle click: Stop");
         return lines.join("\n");
+    }
+
+    function runCliAction(args) {
+        if (actionProcess.running) return;
+        root.popupError = "";
+        actionProcess.command = [root.cliCommand].concat(args);
+        actionProcess.running = true;
+    }
+
+    function refreshHistory() {
+        if (historyProcess.running) return;
+        root.historyBuffer = "";
+        historyProcess.command = [root.cliCommand, "history", "--json", "--limit", "5"];
+        historyProcess.running = true;
     }
 
     function applyStatusJson(rawLine) {
         if (!rawLine || rawLine.trim().length === 0) return;
         try {
             var data = JSON.parse(rawLine);
+            if (data.ok === false && data.error) {
+                root.popupError = String(data.error);
+            } else if (data.ok === true) {
+                root.popupError = "";
+            }
             var payload = data.status ? data.status : data;
+            var prevReply = root.lastReply;
+            var prevAction = root.lastAction;
             if (payload.active !== undefined) root.active = Boolean(payload.active);
             if (payload.state !== undefined) root.daemonState = String(payload.state);
             if (payload.mode !== undefined) root.daemonMode = String(payload.mode);
+            if (payload.speak_replies !== undefined) root.speakReplies = Boolean(payload.speak_replies);
             if (payload.provider !== undefined) {
+                root.activeProvider = String(payload.provider);
                 var modelPart = payload.model ? ("/" + String(payload.model)) : "";
-                root.providerLabel = String(payload.provider) + modelPart;
+                root.providerLabel = root.activeProvider + modelPart;
             }
             if (payload.detail !== undefined) root.detailText = String(payload.detail);
             if (payload.last_reply !== undefined) root.lastReply = String(payload.last_reply);
@@ -122,8 +171,17 @@ Ui.BarWidget {
                 root.overlayVisible = false;
                 root.overlayMonitor = "";
             }
+            if (root.popupOpen && (root.lastReply !== prevReply || root.lastAction !== prevAction)) {
+                root.refreshHistory();
+            }
         } catch (err) {
             // Ignore malformed status lines
+        }
+    }
+
+    onPopupOpenChanged: {
+        if (root.popupOpen) {
+            root.refreshHistory();
         }
     }
 
@@ -173,6 +231,17 @@ Ui.BarWidget {
     }
 
     Process {
+        id: abortProcess
+        running: false
+        command: [root.cliCommand, "abort"]
+        stdout: SplitParser {
+            onRead: function(line) {
+                root.applyStatusJson(line);
+            }
+        }
+    }
+
+    Process {
         id: confirmProcess
         running: false
         command: root.pendingConfirmationId ? [root.cliCommand, "confirm", root.pendingConfirmationId] : [root.cliCommand, "confirm"]
@@ -190,6 +259,526 @@ Ui.BarWidget {
         stdout: SplitParser {
             onRead: function(line) {
                 root.applyStatusJson(line);
+            }
+        }
+    }
+
+    Process {
+        id: actionProcess
+        running: false
+        stdout: SplitParser {
+            onRead: function(line) {
+                root.applyStatusJson(line);
+            }
+        }
+        stderr: SplitParser {
+            onRead: function(line) {
+                if (line && line.trim().length > 0) {
+                    root.popupError = line.trim();
+                }
+            }
+        }
+    }
+
+    Process {
+        id: historyProcess
+        running: false
+        stdout: SplitParser {
+            onRead: function(line) {
+                root.historyBuffer += line + "\n";
+            }
+        }
+        onExited: function() {
+            try {
+                var parsed = JSON.parse(root.historyBuffer.trim());
+                if (Array.isArray(parsed)) {
+                    root.recentHistory = parsed.reverse();
+                }
+            } catch (err) {
+                // Keep previous history on parse error
+            }
+        }
+    }
+
+    // Click-outside dismiss backdrop for the Quick-Settings Popup
+    PanelWindow {
+        id: popupBackdrop
+        screen: root.screen
+        visible: root.popupOpen
+        color: "transparent"
+        exclusionMode: ExclusionMode.Ignore
+        WlrLayershell.layer: WlrLayer.Top
+        WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+        anchors {
+            top: true
+            bottom: true
+            left: true
+            right: true
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            onClicked: root.popupOpen = false
+        }
+    }
+
+    // Quick-Settings Popup Card (right-click on bar icon)
+    PopupWindow {
+        id: quickPopup
+        visible: root.popupOpen
+        color: "transparent"
+        implicitWidth: 356
+        implicitHeight: popupCard.implicitHeight + 8
+
+        anchor {
+            item: buttonItem
+            edges: Edges.Bottom | Edges.Right
+            gravity: Edges.Bottom | Edges.Left
+            adjustment: PopupAdjustment.Slide | PopupAdjustment.Flip
+        }
+
+        Rectangle {
+            id: popupCard
+            anchors.top: parent.top
+            anchors.topMargin: 6
+            anchors.left: parent.left
+            anchors.right: parent.right
+            implicitHeight: cardColumn.implicitHeight + 24
+            radius: 12
+            color: root.surfaceBg
+            border.color: root.isConfirming ? "#fab387" : root.borderCol
+            border.width: 1
+
+            ColumnLayout {
+                id: cardColumn
+                anchors.fill: parent
+                anchors.margins: 12
+                spacing: 10
+
+                // Header: status + Toggle / Abort / Close
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+
+                    Text {
+                        text: root.iconGlyph
+                        color: root.stateColor
+                        font.pixelSize: 16
+                    }
+
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 1
+
+                        Text {
+                            text: "Omadive"
+                            color: root.textPrimary
+                            font.pixelSize: 13
+                            font.bold: true
+                        }
+
+                        Text {
+                            text: root.providerLabel ? (root.daemonState + " · " + root.providerLabel) : root.daemonState
+                            color: root.textMuted
+                            font.pixelSize: 11
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                    }
+
+                    Rectangle {
+                        implicitWidth: toggleBtnText.implicitWidth + 14
+                        implicitHeight: 24
+                        radius: 6
+                        color: root.active ? "#a6e3a1" : root.surfaceAlt
+
+                        Text {
+                            id: toggleBtnText
+                            anchors.centerIn: parent
+                            text: root.active ? "On" : "Off"
+                            color: root.active ? "#11111b" : root.textPrimary
+                            font.pixelSize: 11
+                            font.bold: true
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (!toggleProcess.running) toggleProcess.running = true;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        visible: root.active || root.daemonState === "thinking" || root.daemonState === "executing" || root.isConfirming
+                        implicitWidth: abortBtnText.implicitWidth + 12
+                        implicitHeight: 24
+                        radius: 6
+                        color: "#f38ba8"
+
+                        Text {
+                            id: abortBtnText
+                            anchors.centerIn: parent
+                            text: "Abort"
+                            color: "#11111b"
+                            font.pixelSize: 11
+                            font.bold: true
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (!abortProcess.running) abortProcess.running = true;
+                            }
+                        }
+                    }
+
+                    Rectangle {
+                        implicitWidth: 24
+                        implicitHeight: 24
+                        radius: 6
+                        color: root.surfaceAlt
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "×"
+                            color: root.textMuted
+                            font.pixelSize: 14
+                            font.bold: true
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.popupOpen = false
+                        }
+                    }
+                }
+
+                // Inline Error Banner (shows failed provider hot-swap or daemon error)
+                Rectangle {
+                    readonly property string activeErr: root.popupError.length > 0 ? root.popupError : root.lastError
+                    visible: activeErr.length > 0
+                    Layout.fillWidth: true
+                    implicitHeight: errText.implicitHeight + 12
+                    radius: 6
+                    color: Qt.rgba(0.95, 0.55, 0.66, 0.16)
+                    border.color: "#f38ba8"
+                    border.width: 1
+
+                    Text {
+                        id: errText
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        text: parent.activeErr
+                        color: "#f38ba8"
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
+                // Pending Confirmation Banner (visible when destructive/guarded tool awaits approval)
+                Rectangle {
+                    visible: root.isConfirming && root.pendingTool.length > 0
+                    Layout.fillWidth: true
+                    implicitHeight: confirmCol.implicitHeight + 16
+                    radius: 8
+                    color: Qt.rgba(0.98, 0.70, 0.53, 0.16)
+                    border.color: "#fab387"
+                    border.width: 1
+
+                    ColumnLayout {
+                        id: confirmCol
+                        anchors.fill: parent
+                        anchors.margins: 8
+                        spacing: 6
+
+                        Text {
+                            text: "Confirm action: " + root.pendingTool
+                            color: "#fab387"
+                            font.pixelSize: 12
+                            font.bold: true
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+
+                        Text {
+                            visible: root.pendingReason.length > 0
+                            text: root.pendingReason
+                            color: root.textPrimary
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: 28
+                                radius: 6
+                                color: "#a6e3a1"
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "Approve"
+                                    color: "#11111b"
+                                    font.pixelSize: 12
+                                    font.bold: true
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (!confirmProcess.running) confirmProcess.running = true;
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: 28
+                                radius: 6
+                                color: "#f38ba8"
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: "Reject"
+                                    color: "#11111b"
+                                    font.pixelSize: 12
+                                    font.bold: true
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        if (!rejectProcess.running) rejectProcess.running = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Activation Mode (PTT / VAD) + Spoken Replies (TTS)
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 28
+                        radius: 6
+                        color: root.daemonMode === "ptt" ? root.accentCol : root.surfaceAlt
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "Push-to-Talk"
+                            color: root.daemonMode === "ptt" ? "#11111b" : root.textPrimary
+                            font.pixelSize: 11
+                            font.bold: root.daemonMode === "ptt"
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.runCliAction(["mode", "ptt"])
+                        }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 28
+                        radius: 6
+                        color: root.daemonMode === "vad" ? root.accentCol : root.surfaceAlt
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "Always-On VAD"
+                            color: root.daemonMode === "vad" ? "#11111b" : root.textPrimary
+                            font.pixelSize: 11
+                            font.bold: root.daemonMode === "vad"
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.runCliAction(["mode", "vad"])
+                        }
+                    }
+
+                    Rectangle {
+                        implicitWidth: ttsLabel.implicitWidth + 16
+                        implicitHeight: 28
+                        radius: 6
+                        color: root.speakReplies ? "#cba6f7" : root.surfaceAlt
+
+                        Text {
+                            id: ttsLabel
+                            anchors.centerIn: parent
+                            text: root.speakReplies ? "TTS On" : "TTS Off"
+                            color: root.speakReplies ? "#11111b" : root.textMuted
+                            font.pixelSize: 11
+                            font.bold: root.speakReplies
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.runCliAction(["tts", root.speakReplies ? "off" : "on"])
+                        }
+                    }
+                }
+
+                // AI Provider Hot-Swap Grid
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 5
+
+                    Text {
+                        text: "AI Provider"
+                        color: root.textMuted
+                        font.pixelSize: 11
+                        font.bold: true
+                    }
+
+                    GridLayout {
+                        Layout.fillWidth: true
+                        columns: 3
+                        columnSpacing: 6
+                        rowSpacing: 6
+
+                        Repeater {
+                            model: root.providerOptions
+                            delegate: Rectangle {
+                                required property var modelData
+                                readonly property bool isSelected: root.activeProvider === modelData.id
+                                Layout.fillWidth: true
+                                implicitHeight: 26
+                                radius: 6
+                                color: isSelected ? root.accentCol : root.surfaceAlt
+
+                                Text {
+                                    anchors.centerIn: parent
+                                    text: modelData.label
+                                    color: isSelected ? "#11111b" : root.textPrimary
+                                    font.pixelSize: 11
+                                    font.bold: isSelected
+                                }
+
+                                MouseArea {
+                                    anchors.fill: parent
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.runCliAction(["provider", modelData.id])
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Divider
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: 1
+                    color: root.borderCol
+                }
+
+                // Recent History (last 5 commands from `omadive history --json --limit 5`)
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: 4
+
+                    RowLayout {
+                        Layout.fillWidth: true
+
+                        Text {
+                            text: "Recent Commands"
+                            color: root.textMuted
+                            font.pixelSize: 11
+                            font.bold: true
+                            Layout.fillWidth: true
+                        }
+
+                        Text {
+                            text: "Refresh"
+                            color: root.accentCol
+                            font.pixelSize: 10
+
+                            MouseArea {
+                                anchors.fill: parent
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: root.refreshHistory()
+                            }
+                        }
+                    }
+
+                    Text {
+                        visible: root.recentHistory.length === 0
+                        text: "No commands recorded yet."
+                        color: root.textMuted
+                        font.pixelSize: 11
+                    }
+
+                    Repeater {
+                        model: root.recentHistory
+                        delegate: Rectangle {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            implicitHeight: histCol.implicitHeight + 10
+                            radius: 6
+                            color: root.surfaceAlt
+
+                            ColumnLayout {
+                                id: histCol
+                                anchors.fill: parent
+                                anchors.margins: 5
+                                spacing: 2
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+
+                                    Rectangle {
+                                        width: 7
+                                        height: 7
+                                        radius: 3.5
+                                        color: modelData.ok ? "#a6e3a1" : "#f38ba8"
+                                    }
+
+                                    Text {
+                                        text: modelData.command ? String(modelData.command) : "(voice)"
+                                        color: root.textPrimary
+                                        font.pixelSize: 11
+                                        font.bold: true
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+
+                                    Text {
+                                        text: modelData.provider ? String(modelData.provider) : ""
+                                        color: root.textMuted
+                                        font.pixelSize: 10
+                                    }
+                                }
+
+                                Text {
+                                    visible: Boolean(modelData.reply || modelData.error)
+                                    text: modelData.reply ? String(modelData.reply) : String(modelData.error || "")
+                                    color: modelData.ok ? root.textMuted : "#f38ba8"
+                                    font.pixelSize: 10
+                                    elide: Text.ElideRight
+                                    Layout.fillWidth: true
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -299,6 +888,8 @@ Ui.BarWidget {
                 return;
             }
             if (buttonCode === Qt.RightButton) {
+                root.popupOpen = !root.popupOpen;
+            } else if (buttonCode === Qt.MiddleButton) {
                 if (!cancelProcess.running) cancelProcess.running = true;
             } else {
                 if (!toggleProcess.running) toggleProcess.running = true;

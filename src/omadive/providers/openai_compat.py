@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -13,6 +14,12 @@ from omadive.providers.http import post_json
 from omadive.tools.registry import ToolSpec
 
 JsonPostFn = Callable[..., Awaitable[dict[str, Any]]]
+_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:openai/)?(?:o[134]|gpt-5)(?:$|[-.])", re.IGNORECASE)
+
+
+def _is_openai_reasoning_model(model: str) -> bool:
+    """Return True for OpenAI reasoning models (o1/o3/o4/gpt-5 families) that reject non-default `temperature`."""
+    return bool(_OPENAI_REASONING_MODEL_RE.match(model.strip()))
 
 
 def tool_specs_to_openai_tools(specs: list[ToolSpec]) -> list[dict[str, Any]]:
@@ -173,8 +180,9 @@ class OpenAICompatibleProvider(LLMProvider):
                 messages,
                 include_images=self.supports_vision,
             ),
-            "temperature": self.temperature,
         }
+        if not _is_openai_reasoning_model(self.model):
+            payload["temperature"] = self.temperature
         if tools:
             payload["tools"] = tool_specs_to_openai_tools(tools)
             payload["tool_choice"] = "auto"

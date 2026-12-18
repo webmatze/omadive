@@ -127,8 +127,12 @@ class SafetyConfig(BaseModel):
     max_consecutive_errors: int = 3
     notify_on_action: bool = False
     osd_feedback: bool = True
+    speak_replies: bool = False
+    tts_voice: str | None = None
     audit_log: bool = True
     audit_log_path: Path = Field(default_factory=default_audit_log_path)
+    audit_max_bytes: int = 5 * 1024 * 1024
+    audit_backup_count: int = 3
 
 
 class MemoryConfig(BaseModel):
@@ -277,8 +281,14 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.safety.confirm_pointer = _parse_bool_env(env_confirm_ptr)
     if env_osd := os.environ.get("OMADIVE_OSD_FEEDBACK"):
         cfg.safety.osd_feedback = _parse_bool_env(env_osd)
+    if env_tts := os.environ.get("OMADIVE_SPEAK_REPLIES"):
+        cfg.safety.speak_replies = _parse_bool_env(env_tts)
+    if env_tts_voice := os.environ.get("OMADIVE_TTS_VOICE"):
+        cfg.safety.tts_voice = env_tts_voice.strip()
     if env_audit := os.environ.get("OMADIVE_AUDIT_LOG"):
         cfg.safety.audit_log = _parse_bool_env(env_audit)
+    if env_audit_max := os.environ.get("OMADIVE_AUDIT_MAX_BYTES"):
+        cfg.safety.audit_max_bytes = max(0, int(env_audit_max.strip()))
     if env_mem := os.environ.get("OMADIVE_MEMORY_TURNS"):
         cfg.memory.max_turns = max(0, int(env_mem.strip()))
     if env_fp := os.environ.get("OMADIVE_FAST_PATH"):

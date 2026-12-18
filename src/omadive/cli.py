@@ -521,6 +521,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_mode = sub.add_parser("mode", help="Switch live activation mode between 'ptt' (Push-to-Talk) and 'vad' (always-on)")
     p_mode.add_argument("value", choices=["ptt", "vad"], help="Activation mode")
 
+    p_tts = sub.add_parser("tts", help="Toggle or set optional spoken replies via `omarchy voice say`")
+    p_tts.add_argument("state", nargs="?", default="toggle", choices=["on", "off", "toggle"], help="TTS state")
+    p_tts.add_argument("--voice", default=None, help="Optional Omarchy voice name (e.g. woman, man)")
+
     p_prov = sub.add_parser("provider", help="Hot-swap the running daemon's AI provider/model without restarting")
     p_prov.add_argument(
         "name",
@@ -652,6 +656,15 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_socket_action(config, "ptt_stop", autostart=False))
     if args.command == "mode":
         return asyncio.run(_cmd_socket_action(config, "set_mode", extra={"mode": args.value}))
+    if args.command == "tts":
+        extra_tts: dict[str, Any] = {}
+        if args.state == "on":
+            extra_tts["enabled"] = True
+        elif args.state == "off":
+            extra_tts["enabled"] = False
+        if args.voice is not None:
+            extra_tts["voice"] = args.voice
+        return asyncio.run(_cmd_socket_action(config, "set_tts", extra=extra_tts))
     if args.command == "provider":
         extra: dict[str, Any] = {"provider": args.name}
         if args.model is not None:
@@ -688,7 +701,12 @@ def main(argv: list[str] | None = None) -> int:
             blocked_tools.update(config.safety.confirm_tools)
             if config.safety.confirm_pointer:
                 blocked_tools.update({"click_at", "drag_mouse"})
-        audit_logger = AuditLogger(config.safety.audit_log_path, enabled=config.safety.audit_log)
+        audit_logger = AuditLogger(
+            config.safety.audit_log_path,
+            enabled=config.safety.audit_log,
+            max_bytes=config.safety.audit_max_bytes,
+            backup_count=config.safety.audit_backup_count,
+        )
         if args.transport == "http":
             asyncio.run(
                 run_mcp_http(

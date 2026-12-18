@@ -152,6 +152,8 @@ class DesktopAgent:
         self.audit = audit_logger or AuditLogger(
             config.safety.audit_log_path,
             enabled=config.safety.audit_log,
+            max_bytes=config.safety.audit_max_bytes,
+            backup_count=config.safety.audit_backup_count,
         )
         self.fast_path = FastPathRouter(config.fast_path)
         for idx, macro in enumerate(config.fast_path.macros):

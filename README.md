@@ -141,7 +141,7 @@ Click the new microphone icon in your top bar to arm Omadive:
 | 🟠 Orange (`󰀦`) | `confirming` | Waiting for local approval (Left-click: Approve · Right-click: Reject) |
 | 🔴 Red (`󰍭`) | `error` | Error (hover tooltip for details) |
 
-> **Left-click:** Toggle On/Off (or Approve when confirming) · **Right-click:** Instant stop / cancel (or Reject when confirming)
+> **Left-click:** Toggle On/Off (or Approve when confirming) · **Right-click:** Open/close Quick-Settings Popup (mode, providers, TTS, history, Approve/Reject) · **Middle-click:** Instant stop / cancel
 
 ### 4. Add Push-to-Talk to `~/.config/hypr/hyprland.lua`
 
@@ -237,6 +237,11 @@ allow_close_window = true
 confirm_destructive = true
 confirm_pointer = false
 notify_on_action = false
+osd_feedback = true
+speak_replies = false   # Optional spoken confirmations via `omarchy voice say`
+# tts_voice = "woman"   # Optional Omarchy voice name (`omarchy voice voice --list`)
+audit_max_bytes = 5242880
+audit_backup_count = 3
 
 [fast_path]
 enabled = true          # <30ms local pre-router (0 LLM tokens for common commands)
@@ -281,6 +286,11 @@ omadive doctor
 omadive provider ollama --model qwen2.5:7b --stt whisper-cli
 omadive provider omarchy --stt whisper-cli
 omadive provider gemini
+
+# Toggle optional spoken replies (`omarchy voice say`) live
+omadive tts on
+omadive tts off
+omadive tts toggle --voice woman
 
 # Approve / reject pending destructive actions or abort immediately
 omadive confirm
@@ -360,8 +370,9 @@ systemctl --user enable --now omadive.service
 - [x] **Local Fast-Path Pre-Router & Custom Macros:** <30 ms zero-LLM execution for common EN/DE commands & user-defined `config.toml` macros ([#5](https://github.com/webmatze/omadive/issues/5))
 - [x] **One-Command Setup, AUR `PKGBUILD` & `omarchy plugin add` Support** ([#10](https://github.com/webmatze/omadive/issues/10))
 - [x] **GitHub Actions CI & Offline Evaluation Suite** ([#13](https://github.com/webmatze/omadive/issues/13))
+- [x] **Quickshell Quick-Settings Popup & Optional `omarchy voice say` TTS** ([#11](https://github.com/webmatze/omadive/issues/11))
+- [x] **XDG `.desktop` App Allowlist, OpenAI Reasoning Models & Audit Log Rotation** ([#12](https://github.com/webmatze/omadive/issues/12))
 - [ ] **Real-Time Bidirectional Voice:** Gemini Live API & OpenAI Realtime API with instant barge-in ([#4](https://github.com/webmatze/omadive/issues/4))
-- [ ] **Quickshell Quick-Settings Popup & Optional `omarchy voice say` TTS** ([#11](https://github.com/webmatze/omadive/issues/11))
 - [ ] **Streaming Local ASR (`sherpa-onnx` / `SenseVoice-Small`) & Neural VAD / Wake Word** ([#7](https://github.com/webmatze/omadive/issues/7), [#8](https://github.com/webmatze/omadive/issues/8))
 - [ ] **Coding-Agent Handoff Tool & Pluggable Live Vision-Motor Workers (`Dexter-1 0.8B`)** ([#6](https://github.com/webmatze/omadive/issues/6), [#9](https://github.com/webmatze/omadive/issues/9))
 
