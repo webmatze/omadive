@@ -107,7 +107,7 @@ class ProviderConfig(BaseModel):
     supports_vision: bool | None = None
     # Real-time bidirectional voice streaming (`omadive mode live`) settings
     live_model: str | None = None
-    live_voice: str = "alloy"
+    live_voice: str | None = None
     live_audio_output: bool = True
     extra_headers: dict[str, str] = Field(default_factory=dict)
 

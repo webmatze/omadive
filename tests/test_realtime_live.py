@@ -15,7 +15,7 @@ import pytest
 from omadive.agent import DesktopAgent
 from omadive.audit import read_audit_history
 from omadive.audio.capture import build_capture_command
-from omadive.audio.playback import build_playback_command
+from omadive.audio.playback import PipeWireAudioPlayer, build_playback_command
 from omadive.config import AudioConfig, FastPathConfig, OmadiveConfig, ProviderConfig, SafetyConfig
 from omadive.daemon import OmadiveDaemon, send_daemon_command
 from omadive.providers.base import LLMProvider, Message, ProviderTurn, ToolCall, ToolResponse
@@ -28,7 +28,7 @@ from omadive.providers.realtime import (
     create_realtime_session,
     tool_specs_to_openai_realtime_tools,
 )
-from omadive.tools import ToolRegistry, ToolRisk, ToolSpec
+from omadive.tools import ToolRegistry, ToolResult, ToolRisk, ToolSpec
 
 
 # ---------------------------------------------------------------------------
@@ -91,6 +91,24 @@ async def test_gemini_live_session_connect_send_and_receive() -> None:
         ),
     ]
 
+    # Mimic google-genai 3.9.0 AsyncSession.receive(): breaks after turn_complete on each turn!
+    turn_batches = [
+        server_msgs[:5],  # Turn 1 ends with turn_complete=True
+        [
+            server_msgs[5],  # Turn 2: interrupted
+            SimpleNamespace(
+                server_content=SimpleNamespace(
+                    input_transcription=SimpleNamespace(text="Second turn"),
+                    output_transcription=SimpleNamespace(text="Done second."),
+                    model_turn=None,
+                    interrupted=False,
+                    turn_complete=True,
+                )
+            ),
+        ],
+    ]
+    receive_calls = 0
+
     class FakeAsyncSession:
         async def send_realtime_input(self, **kwargs: Any) -> None:
             sent_realtime.append(kwargs)
@@ -102,7 +120,12 @@ async def test_gemini_live_session_connect_send_and_receive() -> None:
             sent_realtime.append({"client_content": kwargs})
 
         async def receive(self) -> AsyncIterator[Any]:
-            for m in server_msgs:
+            nonlocal receive_calls
+            if receive_calls >= len(turn_batches):
+                return
+            batch = turn_batches[receive_calls]
+            receive_calls += 1
+            for m in batch:
                 yield m
 
     class FakeConnectCtx:
@@ -168,7 +191,11 @@ async def test_gemini_live_session_connect_send_and_receive() -> None:
         "audio",
         "turn_complete",
         "interrupted",
+        "input_transcript",
+        "output_transcript",
+        "turn_complete",
     ]
+    assert receive_calls == 2  # Proves adapter re-entered session.receive() after Turn 1's turn_complete!
     assert events[2].tool_calls[0].name == "switch_workspace"
     assert events[3].cancelled_call_ids == ["fc_old"]
     assert events[5].audio_bytes == raw_audio_out
@@ -224,9 +251,13 @@ async def test_openai_realtime_session_protocol_and_barge_in() -> None:
                 "arguments": '{"mute": "on"}',
             }
         ),
+        # Intermediate function-call-only response.done MUST NOT emit turn_complete!
+        json.dumps({"type": "response.done", "response": {"status": "completed", "output": [{"type": "function_call"}]}}),
+        # Benign cancel-when-idle error MUST NOT emit error!
+        json.dumps({"type": "error", "error": {"code": "response_cancel_not_active", "message": "no active response"}}),
         json.dumps({"type": "response.audio.delta", "delta": base64.b64encode(audio_chunk).decode("ascii")}),
         json.dumps({"type": "response.audio_transcript.delta", "delta": "Muted."}),
-        json.dumps({"type": "response.done"}),
+        json.dumps({"type": "response.done", "response": {"status": "completed", "output": [{"type": "message"}]}}),
         json.dumps({"type": "error", "error": {"message": "rate limited"}}),
     ]
 
@@ -306,10 +337,12 @@ def test_create_realtime_session_factory_and_audio_commands(monkeypatch: pytest.
     gem = create_realtime_session(OmadiveConfig(provider=ProviderConfig(provider="gemini")))
     assert isinstance(gem, GeminiLiveSession)
     assert gem.input_sample_rate == 16000
+    assert gem.voice_name is None  # Must NOT send OpenAI's 'alloy' voice to Gemini by default!
 
     oai = create_realtime_session(OmadiveConfig(provider=ProviderConfig(provider="openai")))
     assert isinstance(oai, OpenAIRealtimeSession)
     assert oai.input_sample_rate == 24000
+    assert oai.voice == "alloy"
 
     with pytest.raises(RuntimeError, match="requires provider 'gemini' or 'openai'"):
         create_realtime_session(OmadiveConfig(provider=ProviderConfig(provider="ollama")))
@@ -361,6 +394,7 @@ class _FakeRealtimeSession(RealtimeSession):
     def __init__(self) -> None:
         self.queue: asyncio.Queue[RealtimeEvent | None] = asyncio.Queue()
         self.audio_in: list[bytes] = []
+        self.images_in: list[bytes] = []
         self.tool_responses: list[list[ToolResponse]] = []
         self.cancel_calls = 0
         self.closed = False
@@ -373,7 +407,7 @@ class _FakeRealtimeSession(RealtimeSession):
         self.audio_in.append(pcm_bytes)
 
     async def send_image(self, image_bytes: bytes, *, mime_type: str = "image/jpeg") -> None:
-        return None
+        self.images_in.append(image_bytes)
 
     async def send_text(self, text: str, *, end_of_turn: bool = True) -> None:
         return None
@@ -497,13 +531,218 @@ async def test_daemon_live_mode_tools_barge_in_and_abort(tmp_path: Path) -> None
         await asyncio.wait_for(slow_cancelled.wait(), timeout=2.0)
         assert fake_player.interrupt_count >= 1
 
-        # 3. Explicit `omadive abort` cancels response, flushes audio, and keeps live mode armed!
+        # 3. Explicit `omadive abort` cancels response, suppresses trailing audio until next turn,
+        #    audits partial turn, and keeps live mode armed!
+        await fake_session.queue.put(RealtimeEvent(kind="input_transcript", text="Workspace 5"))
+        await fake_session.queue.put(
+            RealtimeEvent(
+                kind="tool_call",
+                tool_calls=[ToolCall(id="c3", name="switch_workspace", arguments={"target": "5"})],
+            )
+        )
+        for _ in range(30):
+            if len(fake_session.tool_responses) >= 2:
+                break
+            await asyncio.sleep(0.02)
+
+        written_before_abort = len(fake_player.written)
         res_abort = await send_daemon_command(sock, {"cmd": "abort"})
         assert res_abort["ok"]
         assert res_abort["status"]["active"] is True
         assert fake_session.cancel_calls >= 1
         assert fake_player.interrupt_count >= 2
+
+        # Stray audio chunk arriving after abort MUST be dropped (must NOT respawn playback!)
+        await fake_session.queue.put(RealtimeEvent(kind="audio", audio_bytes=b"\x99\x88" * 50))
+        await asyncio.sleep(0.05)
+        assert len(fake_player.written) == written_before_abort
+
+        # Abort recorded an audit entry with error="Aborted"
+        entries_after_abort = read_audit_history(audit_path, limit=5)
+        assert entries_after_abort[-1]["ok"] is False
+        assert entries_after_abort[-1]["error"] == "Aborted"
+        assert entries_after_abort[-1]["command"] == "Workspace 5"
     finally:
         await daemon.close()
     assert fake_session.closed is True
     assert fake_player.closed is True
+
+
+@pytest.mark.asyncio
+async def test_live_mode_stop_does_not_hang_max_steps_trips_and_eof_deactivates(tmp_path: Path) -> None:
+    sock = tmp_path / "omadive-live-edge.sock"
+    audit_path = tmp_path / "state" / "history.jsonl"
+    cfg = OmadiveConfig(
+        socket_path=sock,
+        audio=AudioConfig(activation_mode="live"),
+        safety=SafetyConfig(
+            osd_feedback=False,
+            max_steps=2,
+            audit_log=True,
+            audit_log_path=audit_path,
+        ),
+        fast_path=FastPathConfig(enabled=False),
+    )
+
+    reg = ToolRegistry()
+    step_count = 0
+    slow_started = asyncio.Event()
+    mic_cancelled = asyncio.Event()
+
+    async def fake_step() -> dict[str, Any]:
+        nonlocal step_count
+        step_count += 1
+        return {"step": step_count}
+
+    async def fake_slow() -> dict[str, Any]:
+        slow_started.set()
+        await asyncio.sleep(30.0)
+        return {"ok": True}
+
+    async def fake_cap(scope: str = "active_window") -> dict[str, Any]:
+        return {"scope": scope, "_image_bytes": b"\xff\xd8\xff\xd9", "_image_mime_type": "image/jpeg"}
+
+    reg.register(name="step_tool", description="s", parameters={"type": "object", "properties": {}}, handler=fake_step)
+    reg.register(name="slow_tool", description="sl", parameters={"type": "object", "properties": {}}, handler=fake_slow)
+    reg.register(name="capture_screen", description="cap", parameters={"type": "object", "properties": {}}, handler=fake_cap)
+
+    fake_session = _FakeRealtimeSession()
+    fake_player = _FakeAudioPlayer()
+
+    async def fake_pcm_stream(_cfg: AudioConfig, *, sample_rate: int | None = None) -> AsyncIterator[bytes]:
+        try:
+            yield b"\x01\x02" * 160
+            await asyncio.sleep(30.0)
+        except asyncio.CancelledError:
+            mic_cancelled.set()
+            raise
+
+    agent = DesktopAgent(config=cfg, registry=reg, llm_provider=_StubLLM())
+    daemon = OmadiveDaemon(
+        cfg,
+        registry=reg,
+        agent=agent,
+        realtime_session_factory=lambda _c: fake_session,
+        pcm_stream_factory=fake_pcm_stream,
+        audio_player_factory=lambda **kw: fake_player,
+    )
+    await daemon.start()
+    try:
+        await send_daemon_command(sock, {"cmd": "start"})
+        await asyncio.wait_for(fake_session.connected.wait(), timeout=2.0)
+
+        # 1. `live_frame` IPC pushes an on-demand screenshot into the live session
+        res_frame = await send_daemon_command(sock, {"cmd": "live_frame"})
+        assert res_frame["ok"] is True
+        assert fake_session.images_in == [b"\xff\xd8\xff\xd9"]
+
+        # 2. Blocker 3 regression: multi-round tool calls accumulate `_turn_steps` and trip `max_steps=2`
+        await fake_session.queue.put(RealtimeEvent(kind="input_transcript", text="Run three steps"))
+        for idx in range(3):
+            await fake_session.queue.put(
+                RealtimeEvent(kind="tool_call", tool_calls=[ToolCall(id=f"s{idx}", name="step_tool", arguments={})])
+            )
+            # Even if a provider emits turn_complete while tools are pending, steps MUST NOT reset!
+            await fake_session.queue.put(RealtimeEvent(kind="turn_complete"))
+        for _ in range(40):
+            if len(fake_session.tool_responses) >= 3:
+                break
+            await asyncio.sleep(0.02)
+        assert step_count == 2  # 3rd call blocked by max_steps=2!
+        assert fake_session.tool_responses[2][0].payload["ok"] is False
+        assert "max_steps" in fake_session.tool_responses[2][0].payload["error"]
+        await fake_session.queue.put(RealtimeEvent(kind="output_transcript", text="Hit limit."))
+        await fake_session.queue.put(RealtimeEvent(kind="turn_complete"))
+        await asyncio.sleep(0.05)
+
+        # All 3 tool attempts recorded in a single combined audit entry (not fragmented!)
+        hist = read_audit_history(audit_path, limit=5)
+        assert len(hist) == 1
+        assert hist[0]["command"] == "Run three steps"
+        assert len(hist[0]["actions"]) == 3
+
+        # 3. Blocker 2 regression: stop_listening while slow_tool + turn_complete are active MUST NOT HANG
+        await fake_session.queue.put(
+            RealtimeEvent(kind="tool_call", tool_calls=[ToolCall(id="hang1", name="slow_tool", arguments={})])
+        )
+        await asyncio.wait_for(slow_started.wait(), timeout=2.0)
+        await fake_session.queue.put(RealtimeEvent(kind="turn_complete"))
+        await asyncio.sleep(0.02)
+
+        res_stop = await asyncio.wait_for(send_daemon_command(sock, {"cmd": "stop"}), timeout=1.5)
+        assert res_stop["ok"] and res_stop["status"]["active"] is False
+        await asyncio.wait_for(mic_cancelled.wait(), timeout=1.0)
+        assert fake_session.closed is True
+
+        # 4. Blocker 1 + Should-fix (deaf session): clean EOF on mic stream deactivates daemon (`active=False`)
+        eof_session = _FakeRealtimeSession()
+
+        async def finite_mic(_cfg: AudioConfig, *, sample_rate: int | None = None) -> AsyncIterator[bytes]:
+            yield b"\x01\x02" * 160
+            # Mic ends cleanly immediately (EOF)
+
+        daemon._realtime_session_factory = lambda _c: eof_session
+        daemon._pcm_stream_factory = finite_mic
+        await send_daemon_command(sock, {"cmd": "start"})
+        for _ in range(30):
+            st = await send_daemon_command(sock, {"cmd": "status"})
+            if st["status"]["active"] is False and st["status"]["state"] == "off":
+                break
+            await asyncio.sleep(0.05)
+        st_final = await send_daemon_command(sock, {"cmd": "status"})
+        assert st_final["status"]["active"] is False
+        assert st_final["status"]["state"] == "off"
+        assert eof_session.closed is True
+    finally:
+        await daemon.close()
+
+
+@pytest.mark.asyncio
+async def test_pipewire_audio_player_write_is_non_blocking_and_interrupt_clears_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drain_gate = asyncio.Event()
+
+    class SlowStdin:
+        closed = False
+
+        def write(self, data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            await drain_gate.wait()
+
+        def close(self) -> None:
+            self.closed = True
+
+    class FakeProc:
+        pid = 999999
+        returncode: int | None = None
+        stdin = SlowStdin()
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            self.returncode = -15
+            return -15
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> FakeProc:
+        return FakeProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("omadive.audio.playback.build_playback_command", lambda **kw: ["fake-pw-cat"])
+
+    player = PipeWireAudioPlayer(sample_rate=24000)
+    # Enqueuing 20 chunks MUST return immediately even while stdin.drain() is stalled!
+    await asyncio.wait_for(
+        asyncio.gather(*(player.write(b"\x01\x02" * 480) for _ in range(20))),
+        timeout=0.3,
+    )
+    assert player.is_playing
+    # Interrupt MUST immediately clear the queue & stop playback without waiting for drain_gate!
+    await asyncio.wait_for(player.interrupt(), timeout=0.5)
+    assert not player.is_playing

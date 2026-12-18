@@ -226,8 +226,8 @@ model = "gemini-3.5-flash-lite"
 temperature = 0.1
 # Optional real-time bidirectional streaming (`omadive mode live`) settings:
 # live_model = "gemini-2.5-flash-native-audio-preview-12-2025"  # or "gpt-realtime" for OpenAI
-# live_voice = "alloy"
-# live_audio_output = true
+# live_voice = "alloy"   # Optional voice override (OpenAI defaults to "alloy"; omit for Gemini's default voice)
+# live_audio_output = true  # Tip: use headphones or PipeWire AEC so speaker output doesn't trigger barge-in
 
 [audio]
 activation_mode = "ptt" # "ptt" (Push-to-Talk, default) | "vad" (always-on) | "live" (full-duplex streaming)

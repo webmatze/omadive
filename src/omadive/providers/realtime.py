@@ -120,6 +120,7 @@ class GeminiLiveSession(RealtimeSession):
         self._client_factory = client_factory
         self._ctx_mgr: Any = None
         self._session: Any = None
+        self._closed = False
 
     async def connect(self, *, system_prompt: str, tools: list[ToolSpec]) -> None:
         try:
@@ -154,6 +155,7 @@ class GeminiLiveSession(RealtimeSession):
             if self._client_factory is not None
             else genai.Client(api_key=self._api_key)
         )
+        self._closed = False
         self._ctx_mgr = client.aio.live.connect(model=self.model, config=live_config)
         self._session = await self._ctx_mgr.__aenter__()
 
@@ -215,66 +217,75 @@ class GeminiLiveSession(RealtimeSession):
     async def receive(self) -> AsyncIterator[RealtimeEvent]:
         if self._session is None:
             return
-        async for msg in self._session.receive():
-            if getattr(msg, "setup_complete", None) is not None:
-                yield RealtimeEvent(kind="ready")
+        # google-genai's `AsyncSession.receive()` exits after every `turn_complete`,
+        # so keep re-entering until closed or the underlying stream yields no messages (EOF).
+        while not self._closed and self._session is not None:
+            got_any = False
+            async for msg in self._session.receive():
+                got_any = True
+                if getattr(msg, "setup_complete", None) is not None:
+                    yield RealtimeEvent(kind="ready")
 
-            tool_cancel = getattr(msg, "tool_call_cancellation", None)
-            if tool_cancel is not None:
-                ids = [str(cid) for cid in (getattr(tool_cancel, "ids", None) or [])]
-                if ids:
-                    yield RealtimeEvent(kind="tool_call_cancel", cancelled_call_ids=ids)
+                tool_cancel = getattr(msg, "tool_call_cancellation", None)
+                if tool_cancel is not None:
+                    ids = [str(cid) for cid in (getattr(tool_cancel, "ids", None) or [])]
+                    if ids:
+                        yield RealtimeEvent(kind="tool_call_cancel", cancelled_call_ids=ids)
 
-            tool_call = getattr(msg, "tool_call", None)
-            if tool_call is not None:
-                calls: list[ToolCall] = []
-                for idx, fc in enumerate(getattr(tool_call, "function_calls", None) or []):
-                    name = str(getattr(fc, "name", "") or "").strip()
-                    if not name:
-                        continue
-                    call_id = str(getattr(fc, "id", None) or f"live_{idx}_{name}")
-                    raw_args = getattr(fc, "args", None)
-                    args = dict(raw_args) if isinstance(raw_args, dict) else {}
-                    calls.append(ToolCall(id=call_id, name=name, arguments=args))
-                if calls:
-                    yield RealtimeEvent(kind="tool_call", tool_calls=calls)
+                tool_call = getattr(msg, "tool_call", None)
+                if tool_call is not None:
+                    calls: list[ToolCall] = []
+                    for idx, fc in enumerate(getattr(tool_call, "function_calls", None) or []):
+                        name = str(getattr(fc, "name", "") or "").strip()
+                        if not name:
+                            continue
+                        call_id = str(getattr(fc, "id", None) or f"live_{idx}_{name}")
+                        raw_args = getattr(fc, "args", None)
+                        args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                        calls.append(ToolCall(id=call_id, name=name, arguments=args))
+                    if calls:
+                        yield RealtimeEvent(kind="tool_call", tool_calls=calls)
 
-            sc = getattr(msg, "server_content", None)
-            if sc is None:
-                continue
+                sc = getattr(msg, "server_content", None)
+                if sc is None:
+                    continue
 
-            if getattr(sc, "interrupted", False):
-                yield RealtimeEvent(kind="interrupted")
+                if getattr(sc, "interrupted", False):
+                    yield RealtimeEvent(kind="interrupted")
 
-            in_tx = getattr(sc, "input_transcription", None)
-            if in_tx and getattr(in_tx, "text", None):
-                yield RealtimeEvent(kind="input_transcript", text=str(in_tx.text))
+                in_tx = getattr(sc, "input_transcription", None)
+                if in_tx and getattr(in_tx, "text", None):
+                    yield RealtimeEvent(kind="input_transcript", text=str(in_tx.text))
 
-            out_tx = getattr(sc, "output_transcription", None)
-            if out_tx and getattr(out_tx, "text", None):
-                yield RealtimeEvent(kind="output_transcript", text=str(out_tx.text))
+                out_tx = getattr(sc, "output_transcription", None)
+                if out_tx and getattr(out_tx, "text", None):
+                    yield RealtimeEvent(kind="output_transcript", text=str(out_tx.text))
 
-            model_turn = getattr(sc, "model_turn", None)
-            if model_turn is not None:
-                for part in getattr(model_turn, "parts", None) or []:
-                    inline = getattr(part, "inline_data", None)
-                    if inline is not None and getattr(inline, "data", None):
-                        raw_data = inline.data
-                        if isinstance(raw_data, str):
-                            raw_data = base64.b64decode(raw_data)
-                        yield RealtimeEvent(
-                            kind="audio",
-                            audio_bytes=bytes(raw_data),
-                            sample_rate=self.output_sample_rate,
-                        )
-                    part_text = getattr(part, "text", None)
-                    if part_text:
-                        yield RealtimeEvent(kind="text", text=str(part_text))
+                model_turn = getattr(sc, "model_turn", None)
+                if model_turn is not None:
+                    for part in getattr(model_turn, "parts", None) or []:
+                        inline = getattr(part, "inline_data", None)
+                        if inline is not None and getattr(inline, "data", None):
+                            raw_data = inline.data
+                            if isinstance(raw_data, str):
+                                raw_data = base64.b64decode(raw_data)
+                            yield RealtimeEvent(
+                                kind="audio",
+                                audio_bytes=bytes(raw_data),
+                                sample_rate=self.output_sample_rate,
+                            )
+                        part_text = getattr(part, "text", None)
+                        if part_text:
+                            yield RealtimeEvent(kind="text", text=str(part_text))
 
-            if getattr(sc, "turn_complete", False):
-                yield RealtimeEvent(kind="turn_complete")
+                if getattr(sc, "turn_complete", False):
+                    yield RealtimeEvent(kind="turn_complete")
+
+            if not got_any:
+                break
 
     async def close(self) -> None:
+        self._closed = True
         ctx = self._ctx_mgr
         self._ctx_mgr = None
         self._session = None
@@ -495,10 +506,24 @@ class OpenAIRealtimeSession(RealtimeSession):
                         tool_calls=[ToolCall(id=call_id, name=name, arguments=args, parse_error=parse_err)],
                     )
             elif ev_type == "response.done":
-                yield RealtimeEvent(kind="turn_complete")
+                resp = ev.get("response") or {}
+                status = str(resp.get("status") or "").lower() if isinstance(resp, dict) else ""
+                outputs = resp.get("output") if isinstance(resp, dict) else None
+                has_fn_call = isinstance(outputs, list) and any(
+                    isinstance(item, dict) and item.get("type") == "function_call"
+                    for item in outputs
+                )
+                # Only finish the conversational turn when this response wasn't an intermediate tool-call
+                # or a cancelled response (so multi-round tool loops keep accumulating max_steps & audit state).
+                if not has_fn_call and status != "cancelled":
+                    yield RealtimeEvent(kind="turn_complete")
             elif ev_type == "error":
                 err_obj = ev.get("error")
                 if isinstance(err_obj, dict):
+                    code = str(err_obj.get("code") or "")
+                    if code == "response_cancel_not_active":
+                        # Harmless race when aborting while no model response is currently streaming
+                        continue
                     msg = str(err_obj.get("message") or json.dumps(err_obj, ensure_ascii=False))
                 else:
                     msg = str(err_obj or "Realtime session error")
@@ -523,7 +548,7 @@ def create_realtime_session(config: OmadiveConfig) -> RealtimeSession:
             model=live_model or DEFAULT_LIVE_MODELS["gemini"],
             temperature=config.provider.temperature,
             audio_output=config.provider.live_audio_output,
-            voice_name=config.provider.live_voice or None,
+            voice_name=(config.provider.live_voice or "").strip() or None,
         )
 
     if prov == "openai":
@@ -531,7 +556,7 @@ def create_realtime_session(config: OmadiveConfig) -> RealtimeSession:
             api_key=config.resolve_api_key(provider_override="openai"),
             model=live_model or DEFAULT_LIVE_MODELS["openai"],
             base_url=config.provider.base_url or "https://api.openai.com/v1",
-            voice=config.provider.live_voice or "alloy",
+            voice=(config.provider.live_voice or "").strip() or "alloy",
             audio_output=config.provider.live_audio_output,
         )
 

@@ -585,6 +585,11 @@ class OmadiveDaemon:
         except Exception as exc:
             self.active = False
             self._set_state("error", detail=str(exc), last_error=str(exc))
+        else:
+            # If the remote live session or mic stream closed cleanly on its own, do not stay falsely active!
+            if self.active and self._live_controller is controller:
+                self.active = False
+                self._set_state("off", detail="Live session ended")
         finally:
             if self._live_controller is controller:
                 self._live_controller = None
@@ -976,6 +981,26 @@ class OmadiveDaemon:
             elif cmd == "clear_memory":
                 self._memory.clear()
                 await self._write_json(writer, {"ok": True, "status": self.snapshot()})
+            elif cmd == "live_frame":
+                if self._live_controller is None:
+                    await self._write_json(
+                        writer,
+                        {"ok": False, "error": "No active live streaming session.", "status": self.snapshot()},
+                    )
+                else:
+                    scope = str(req.get("scope", "active_window"))
+                    cap = await self.registry.execute("capture_screen", {"scope": scope})
+                    if cap.ok and cap.image_bytes:
+                        await self._live_controller.send_screen_frame(
+                            cap.image_bytes,
+                            mime_type=cap.image_mime_type,
+                        )
+                        await self._write_json(writer, {"ok": True, "status": self.snapshot()})
+                    else:
+                        await self._write_json(
+                            writer,
+                            {"ok": False, "error": cap.error or "Screen capture failed.", "status": self.snapshot()},
+                        )
             elif cmd == "text":
                 text = str(req.get("text", ""))
                 req_dry_run = bool(req.get("dry_run")) if req.get("dry_run") is not None else False
