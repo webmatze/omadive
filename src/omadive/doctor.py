@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 from omadive.config import OmadiveConfig
+from omadive.motor import resolve_motor_endpoint
 from omadive.providers.factory import discover_omarchy_model_endpoint
 from omadive.providers.stt import discover_sherpa_model, discover_whisper_model
-from omadive.wayland_pointer import probe_virtual_pointer_support
+from omadive.wayland_pointer import probe_screencopy_support, probe_virtual_pointer_support
 
 
 @dataclass(slots=True)
@@ -316,6 +317,52 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
                     status="warn",
                     detail="AT-SPI 2.0 Python GI bindings not available (grim vision fallback still works)",
                     hint="Install at-spi2-core and python-gobject for semantic UI tree perception.",
+                )
+            )
+
+    # 5b. Live vision-motor worker & screencopy readiness
+    sc_ok, sc_detail = probe_screencopy_support()
+    has_grim = shutil.which("grim") is not None
+    if not config.motor.endpoint:
+        cap_desc = f"{sc_detail}; grim={'ok' if has_grim else 'missing'}"
+        checks.append(
+            DiagnosticCheck(
+                name="vision_motor",
+                status="ok",
+                detail=f"Not configured (optional); capture: {cap_desc}",
+            )
+        )
+    else:
+        try:
+            ep, transport, model_hint = resolve_motor_endpoint(config.motor)
+            if not has_grim:
+                checks.append(
+                    DiagnosticCheck(
+                        name="vision_motor",
+                        status="fail",
+                        detail=f"Motor worker configured ({transport}: {ep}), but `grim` is missing for live frame capture",
+                        hint="Install `grim` for Wayland zwlr_screencopy_v1 frame capture.",
+                    )
+                )
+            else:
+                cap_tag = "zwlr_screencopy_v1+grim" if sc_ok else "grim"
+                checks.append(
+                    DiagnosticCheck(
+                        name="vision_motor",
+                        status="ok",
+                        detail=f"{transport} worker ready ({ep}, model={model_hint}, capture={cap_tag}, fps={config.motor.target_fps})",
+                    )
+                )
+        except Exception as exc:
+            checks.append(
+                DiagnosticCheck(
+                    name="vision_motor",
+                    status="fail",
+                    detail=str(exc),
+                    hint=(
+                        "Set [motor] endpoint = 'ws://127.0.0.1:8766/ws' (or 'http://.../mcp' / 'auto' for omarchy models) "
+                        "or clear OMADIVE_MOTOR_ENDPOINT."
+                    ),
                 )
             )
 

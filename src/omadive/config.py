@@ -203,6 +203,27 @@ class FastPathConfig(BaseModel):
     macros: list[FastPathMacro] = Field(default_factory=list)
 
 
+MOTOR_TRANSPORTS: tuple[str, ...] = ("auto", "websocket", "mcp")
+
+
+class MotorConfig(BaseModel):
+    """Pluggable live vision-motor worker configuration (e.g. Dexter-1 0.8B / Valen-Decision-1.5)."""
+
+    # Endpoint URL (ws://, wss://, http://, https://, stdio:<cmd>) or "auto" for `omarchy models` discovery
+    endpoint: str | None = None
+    transport: Literal["auto", "websocket", "mcp"] = "auto"
+    model_hint: str = "dexter-1"
+    mcp_tool_name: str = "motor_step"
+    api_key_env: str | None = None
+    capture_backend: Literal["auto", "grim", "pipewire"] = "auto"
+    target_fps: float = 5.0
+    max_steps: int = 40
+    max_duration_seconds: float = 20.0
+    min_confidence: float = 0.35
+    frame_max_width: int = 960
+    timeout_seconds: float = 10.0
+
+
 class OmadiveConfig(BaseModel):
     """Top-level Omadive runtime configuration."""
 
@@ -213,6 +234,7 @@ class OmadiveConfig(BaseModel):
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     fast_path: FastPathConfig = Field(default_factory=FastPathConfig)
+    motor: MotorConfig = Field(default_factory=MotorConfig)
 
     def resolve_api_key(self, *, provider_override: str | None = None) -> str | None:
         """Resolve the API key for the active provider from environment variables."""
@@ -385,5 +407,27 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.audio.wake_word_threshold = float(env_wake_thresh.strip())
     if env_wake_window := os.environ.get("OMADIVE_WAKE_WORD_WINDOW_SECONDS"):
         cfg.audio.wake_word_window_seconds = float(env_wake_window.strip())
+    if env_motor_ep := os.environ.get("OMADIVE_MOTOR_ENDPOINT"):
+        cfg.motor.endpoint = env_motor_ep.strip()
+    if env_motor_transport := os.environ.get("OMADIVE_MOTOR_TRANSPORT"):
+        norm_mt = env_motor_transport.strip().lower()
+        if norm_mt not in MOTOR_TRANSPORTS:
+            raise ValueError(
+                f"Invalid OMADIVE_MOTOR_TRANSPORT='{env_motor_transport}'. "
+                f"Expected one of: {', '.join(MOTOR_TRANSPORTS)}."
+            )
+        cfg.motor.transport = norm_mt  # type: ignore[assignment]
+    if env_motor_model := os.environ.get("OMADIVE_MOTOR_MODEL"):
+        cfg.motor.model_hint = env_motor_model.strip()
+    if env_motor_tool := os.environ.get("OMADIVE_MOTOR_MCP_TOOL"):
+        cfg.motor.mcp_tool_name = env_motor_tool.strip()
+    if env_motor_key := os.environ.get("OMADIVE_MOTOR_API_KEY_ENV"):
+        cfg.motor.api_key_env = env_motor_key.strip()
+    if env_motor_fps := os.environ.get("OMADIVE_MOTOR_FPS"):
+        cfg.motor.target_fps = float(env_motor_fps.strip())
+    if env_motor_steps := os.environ.get("OMADIVE_MOTOR_MAX_STEPS"):
+        cfg.motor.max_steps = max(1, int(env_motor_steps.strip()))
+    if env_motor_conf := os.environ.get("OMADIVE_MOTOR_MIN_CONFIDENCE"):
+        cfg.motor.min_confidence = float(env_motor_conf.strip())
 
     return cfg

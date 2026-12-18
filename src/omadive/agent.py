@@ -17,10 +17,13 @@ from omadive.config import OmadiveConfig
 from omadive.fast_path import FastPathMatch, FastPathRouter
 from omadive.providers.base import LLMProvider, Message, STTProvider, ToolResponse
 from omadive.tools.coding import resolve_handoff_target, set_default_coding_agent
+from omadive.tools.motor import set_default_motor_config
 from omadive.tools.pointer import is_preview_only_mode, resolve_target_coordinates
 from omadive.tools.registry import ToolRegistry, ToolResult, ToolRisk
 
-_POINTER_PREVIEW_TOOLS = frozenset({"move_mouse", "click_at", "drag_mouse", "scroll_at", "show_target_overlay"})
+_POINTER_PREVIEW_TOOLS = frozenset(
+    {"move_mouse", "click_at", "drag_mouse", "scroll_at", "show_target_overlay", "run_vision_motor"}
+)
 logger = logging.getLogger(__name__)
 
 
@@ -115,7 +118,9 @@ def build_system_prompt(language: str = "en") -> str:
         "2. For in-app UI interactions (clicking buttons, links, form fields, scrolling, or inspecting screen content), "
         "follow 'Semantic-First, Pixels-Second': call `get_ui_elements` (AT-SPI) first; if elements aren't exposed or "
         "visual context is needed, call `capture_screen(scope='active_window')` (privacy-first). Then use `click_at`, "
-        "`move_mouse`, `drag_mouse`, or `scroll_at` with matching `coord_space` and normalized 0-1000 coordinates.\n"
+        "`move_mouse`, `drag_mouse`, or `scroll_at` with matching `coord_space` and normalized 0-1000 coordinates. "
+        "For continuous fine visual-motor tasks (dragging sliders, drawing, continuous positioning), you may delegate "
+        "to `run_vision_motor` when a vision-motor worker is configured.\n"
         "3. For software engineering, code editing, debugging, git, or repository tasks, prefer `handoff_coding_task` "
         "to delegate cleanly to the user's local coding agent CLI instead of clicking inside an editor.\n"
         "4. Each user turn includes a live JSON snapshot of open windows, the active window, workspaces, and monitors, "
@@ -160,6 +165,7 @@ class DesktopAgent:
         )
         self.fast_path = FastPathRouter(config.fast_path)
         set_default_coding_agent(config.safety.coding_agent)
+        set_default_motor_config(config.motor)
         for idx, macro in enumerate(config.fast_path.macros):
             for act in macro.actions:
                 if act.tool and self.registry.get(act.tool) is None:
@@ -189,7 +195,7 @@ class DesktopAgent:
             return False, ""
         if tool_name in self.config.safety.confirm_tools:
             return True, f"Tool '{tool_name}' requires local confirmation by safety policy."
-        if self.config.safety.confirm_pointer and tool_name in {"click_at", "drag_mouse"}:
+        if self.config.safety.confirm_pointer and tool_name in {"click_at", "drag_mouse", "run_vision_motor"}:
             return True, f"Pointer tool '{tool_name}' requires local confirmation (safety.confirm_pointer = true)."
         if spec.risk == ToolRisk.DESTRUCTIVE and self.config.safety.confirm_destructive:
             return True, f"Destructive tool '{tool_name}' requires local confirmation."
@@ -209,7 +215,7 @@ class DesktopAgent:
         exec_args = dict(raw_args)
         tool_dry_run = dry_run
         if effective_preview:
-            if tool_name in {"move_mouse", "click_at", "drag_mouse", "scroll_at"}:
+            if tool_name in {"move_mouse", "click_at", "drag_mouse", "scroll_at", "run_vision_motor"}:
                 exec_args["preview_only"] = True
             elif tool_name != "show_target_overlay":
                 tool_dry_run = True
