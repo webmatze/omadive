@@ -22,13 +22,17 @@ class SileroSpeechDetector:
         self,
         *,
         sample_rate: int = 16000,
+        channels: int = 1,
         threshold: float = 0.5,
         continue_ratio: float = 0.7,
         score_fn: ScoreFn | None = None,
     ) -> None:
         if sample_rate not in (8000, 16000):
             raise ValueError(f"Silero VAD supports 8000 Hz or 16000 Hz audio (got {sample_rate} Hz).")
+        if channels != 1:
+            raise ValueError(f"Silero VAD requires mono (1-channel) audio (got {channels} channels).")
         self.sample_rate = sample_rate
+        self.channels = channels
         self.threshold = max(0.05, min(0.99, float(threshold)))
         self.continue_threshold = max(0.05, self.threshold * max(0.2, min(1.0, float(continue_ratio))))
         self.window_samples = 512 if sample_rate == 16000 else 256
@@ -103,6 +107,8 @@ class WakeWordDetector:
     def __init__(
         self,
         *,
+        sample_rate: int = 16000,
+        channels: int = 1,
         models: list[str] | None = None,
         threshold: float = 0.5,
         window_seconds: float = 8.0,
@@ -110,7 +116,13 @@ class WakeWordDetector:
         predict_fn: WakePredictFn | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.models = [m.strip() for m in (models or []) if m.strip()]
+        if sample_rate != 16000:
+            raise ValueError(f"openWakeWord requires 16000 Hz audio (got {sample_rate} Hz).")
+        if channels != 1:
+            raise ValueError(f"openWakeWord requires mono (1-channel) audio (got {channels} channels).")
+        self.sample_rate = sample_rate
+        self.channels = channels
+        self.models = [m.strip() for m in (models or []) if m.strip()] or ["hey_jarvis"]
         self.threshold = max(0.05, min(0.99, float(threshold)))
         self.window_seconds = max(1.0, float(window_seconds))
         self.cooldown_seconds = max(0.2, float(cooldown_seconds))
@@ -146,15 +158,15 @@ class WakeWordDetector:
         return self._clock() < self._awake_until
 
     def disarm(self) -> None:
-        """Close the wake-word gate immediately after a command finishes."""
+        """Close the wake-word gate and flush model feature buffers so stale audio cannot re-trigger."""
         self._awake_until = 0.0
         self._buf.clear()
+        if self._model is not None and hasattr(self._model, "reset"):
+            self._model.reset()
 
     def reset(self) -> None:
         self.disarm()
         self._last_trigger = -1e9
-        if self._model is not None and hasattr(self._model, "reset"):
-            self._model.reset()
 
     def _predict_window(self, window_bytes: bytes) -> dict[str, float]:
         pcm = array.array("h")
@@ -193,6 +205,7 @@ def create_speech_detector(config: AudioConfig) -> SileroSpeechDetector | None:
     if config.vad_backend == "silero":
         det = SileroSpeechDetector(
             sample_rate=config.sample_rate,
+            channels=config.channels,
             threshold=config.vad_threshold,
             continue_ratio=max(0.5, min(0.95, config.continue_ratio + 0.2)),
         )
@@ -206,6 +219,8 @@ def create_wake_word_detector(config: AudioConfig) -> WakeWordDetector | None:
     if not config.wake_word_enabled:
         return None
     det = WakeWordDetector(
+        sample_rate=config.sample_rate,
+        channels=config.channels,
         models=config.wake_word_models,
         threshold=config.wake_word_threshold,
         window_seconds=config.wake_word_window_seconds,

@@ -230,9 +230,9 @@ temperature = 0.1
 # live_audio_output = true  # Tip: use headphones or PipeWire AEC so speaker output doesn't trigger barge-in
 
 # Optional local STT backends (`whisper-cli` default, or `sherpa-onnx` / `faster-whisper`):
-# stt_provider = "sherpa-onnx"         # SenseVoice-Small int8 (~20-40 ms local ASR, `uv pip install sherpa-onnx`)
+# stt_provider = "sherpa-onnx"         # SenseVoice-Small int8 (~20-40 ms local ASR for EN/ZH/JA/KO/YUE; `uv pip install sherpa-onnx`)
 # sherpa_model_dir = "~/.local/share/omadive/models/sherpa-onnx-sense-voice-int8"
-# stt_provider = "faster-whisper"      # CTranslate2 Whisper (`uv pip install faster-whisper`)
+# stt_provider = "faster-whisper"      # CTranslate2 Whisper (multilingual incl. German; `uv pip install faster-whisper`)
 # faster_whisper_model = "small"
 
 [audio]
@@ -241,7 +241,11 @@ ptt_min_ms = 350        # Discard accidental taps shorter than 350 ms
 ptt_require_speech = true
 backend = "pw-record"   # "pw-record" (PipeWire native) | "parec" (pipewire-pulse)
 vad_backend = "rms"     # "rms" (zero-dependency default) | "silero" (neural VAD, `uv pip install silero-vad torch`)
+vad_threshold = 0.5
 wake_word_enabled = false # Optional local `openWakeWord` gate for hands-free `vad` mode (`uv pip install openwakeword numpy`)
+wake_word_models = ["hey_jarvis"] # Built-in openWakeWord model names or custom .onnx/.tflite paths
+wake_word_threshold = 0.5
+wake_word_window_seconds = 8.0
 
 [safety]
 mode = "standard"       # "standard" | "dry-run" | "permissive"
@@ -269,7 +273,9 @@ actions = [
 ]
 ```
 
-> **Note on voice + fast-path:** Fast-path always runs on text commands (`omadive run`) and on voice commands whenever speech-to-text transcription runs first (`whisper-cli`, `openai-whisper`, or any non-Gemini LLM). In default Gemini native-audio mode (`provider = "gemini"` + `stt_provider = "auto"`), raw audio is sent directly to Gemini without local transcription; set `stt_provider = "whisper-cli"` under `[provider]` if you want local `<30ms` fast-path routing for voice even with Gemini as the fallback planner.
+> **Note on voice + fast-path:** Fast-path always runs on text commands (`omadive run`) and on voice commands whenever speech-to-text transcription runs first (`whisper-cli`, `sherpa-onnx`, `faster-whisper`, `openai-whisper`, or any non-Gemini LLM). In default Gemini native-audio mode (`provider = "gemini"` + `stt_provider = "auto"`), raw audio is sent directly to Gemini without local transcription; set `stt_provider = "whisper-cli"` (or `"sherpa-onnx"` / `"faster-whisper"`) under `[provider]` if you want local `<30ms` fast-path routing for voice even with Gemini as the fallback planner.
+>
+> **Environment overrides for local speech stack:** `OMADIVE_STT_PROVIDER`, `OMADIVE_SHERPA_MODEL`, `OMADIVE_FASTER_WHISPER_MODEL`, `OMADIVE_VAD_BACKEND`, `OMADIVE_VAD_THRESHOLD`, `OMADIVE_WAKE_WORD`, `OMADIVE_WAKE_WORD_MODELS`, `OMADIVE_WAKE_WORD_THRESHOLD`, `OMADIVE_WAKE_WORD_WINDOW_SECONDS`.
 
 ### One-Command Setup & Packaging
 
@@ -392,7 +398,7 @@ systemctl --user enable --now omadive.service
 - [x] **XDG `.desktop` App Allowlist, OpenAI Reasoning Models & Audit Log Rotation** ([#12](https://github.com/webmatze/omadive/issues/12))
 - [x] **Real-Time Bidirectional Voice:** Gemini Live API & OpenAI Realtime API with instant barge-in (`omadive mode live`) ([#4](https://github.com/webmatze/omadive/issues/4))
 - [x] **Coding-Agent Handoff Tool:** Guarded `handoff_coding_task` with active Hyprland project CWD detection for `omarchy agent`, Claude Code, Codex, OpenCode, Gemini CLI & Antigravity ([#9](https://github.com/webmatze/omadive/issues/9))
-- [x] **Streaming Local ASR (`sherpa-onnx` / `SenseVoice-Small` & `faster-whisper`)** ([#8](https://github.com/webmatze/omadive/issues/8))
+- [x] **Low-Latency Local ASR (`sherpa-onnx` / `SenseVoice-Small` & `faster-whisper`)** ([#8](https://github.com/webmatze/omadive/issues/8))
 - [x] **Local Neural VAD (`Silero VAD`) & Optional Offline Wake Word (`openWakeWord`)** ([#7](https://github.com/webmatze/omadive/issues/7))
 - [ ] **Pluggable Live Vision-Motor Workers (`Dexter-1 0.8B` / `Valen-Decision-1.5`)** ([#6](https://github.com/webmatze/omadive/issues/6))
 

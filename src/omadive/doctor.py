@@ -221,7 +221,22 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
     if config.audio.wake_word_enabled:
         has_oww = importlib.util.find_spec("openwakeword") is not None and importlib.util.find_spec("numpy") is not None
         if has_oww:
-            vad_parts.append(f"wake-word=openWakeWord (threshold={config.audio.wake_word_threshold})")
+            missing_models = [
+                m
+                for m in config.audio.wake_word_models
+                if ("/" in m or m.endswith((".onnx", ".tflite"))) and not Path(m).expanduser().is_file()
+            ]
+            if missing_models:
+                vad_status = "fail"
+                vad_parts.append(f"wake-word model file(s) not found: {', '.join(missing_models)}")
+                vad_hints.append(
+                    "Verify audio.wake_word_models paths or use a built-in openWakeWord model name like 'hey_jarvis'."
+                )
+            else:
+                models_desc = ",".join(config.audio.wake_word_models) or "hey_jarvis"
+                vad_parts.append(
+                    f"wake-word=openWakeWord (models={models_desc}, threshold={config.audio.wake_word_threshold})"
+                )
         else:
             vad_status = "fail"
             vad_parts.append("wake-word=enabled but missing optional deps (openwakeword + numpy)")

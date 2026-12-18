@@ -60,7 +60,7 @@ class AudioConfig(BaseModel):
     vad_threshold: float = 0.5
     # Optional offline wake-word gate (`openWakeWord`) for hands-free `vad` mode
     wake_word_enabled: bool = False
-    wake_word_models: list[str] = Field(default_factory=list)
+    wake_word_models: list[str] = Field(default_factory=lambda: ["hey_jarvis"])
     wake_word_threshold: float = 0.5
     wake_word_window_seconds: float = 8.0
 
@@ -83,6 +83,17 @@ DEFAULT_PROVIDER_MODELS: dict[str, str] = {
     "ollama": "qwen2.5:7b",
     "omarchy": "auto",
 }
+
+STT_PROVIDERS: tuple[str, ...] = (
+    "auto",
+    "native",
+    "whisper-cli",
+    "whisper-local",
+    "sherpa-onnx",
+    "sensevoice",
+    "faster-whisper",
+    "openai-whisper",
+)
 
 
 class ProviderConfig(BaseModel):
@@ -285,19 +296,9 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.provider.model = env_model.strip()
     if env_stt := os.environ.get("OMADIVE_STT_PROVIDER"):
         norm_stt = env_stt.strip().lower()
-        allowed_stt = {
-            "auto",
-            "native",
-            "whisper-cli",
-            "whisper-local",
-            "sherpa-onnx",
-            "sensevoice",
-            "faster-whisper",
-            "openai-whisper",
-        }
-        if norm_stt not in allowed_stt:
+        if norm_stt not in STT_PROVIDERS:
             raise ValueError(
-                f"Invalid OMADIVE_STT_PROVIDER='{env_stt}'. Expected one of: {', '.join(sorted(allowed_stt))}."
+                f"Invalid OMADIVE_STT_PROVIDER='{env_stt}'. Expected one of: {', '.join(sorted(STT_PROVIDERS))}."
             )
         cfg.provider.stt_provider = norm_stt  # type: ignore[assignment]
     if env_sherpa_model := os.environ.get("OMADIVE_SHERPA_MODEL"):
@@ -380,5 +381,9 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.audio.wake_word_enabled = _parse_bool_env(env_wake)
     if env_wake_models := os.environ.get("OMADIVE_WAKE_WORD_MODELS"):
         cfg.audio.wake_word_models = [m.strip() for m in env_wake_models.split(",") if m.strip()]
+    if env_wake_thresh := os.environ.get("OMADIVE_WAKE_WORD_THRESHOLD"):
+        cfg.audio.wake_word_threshold = float(env_wake_thresh.strip())
+    if env_wake_window := os.environ.get("OMADIVE_WAKE_WORD_WINDOW_SECONDS"):
+        cfg.audio.wake_word_window_seconds = float(env_wake_window.strip())
 
     return cfg

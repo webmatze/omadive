@@ -41,6 +41,12 @@ def test_discover_sherpa_model_in_xdg_data_home(tmp_path: Path, monkeypatch: pyt
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     monkeypatch.delenv("OMADIVE_SHERPA_MODEL", raising=False)
 
+    # Unrelated sherpa-onnx model (e.g. KWS zipformer sorting alphabetically before sense-voice) must be ignored
+    kws_dir = tmp_path / "omadive" / "models" / "sherpa-onnx-kws-zipformer"
+    kws_dir.mkdir(parents=True)
+    (kws_dir / "encoder.onnx").write_bytes(b"kws-encoder")
+    (kws_dir / "tokens.txt").write_text("k 0\n", encoding="utf-8")
+
     model_dir = tmp_path / "omadive" / "models" / "sherpa-onnx-sense-voice-int8"
     model_dir.mkdir(parents=True)
     model_onnx = model_dir / "model.int8.onnx"
@@ -52,6 +58,11 @@ def test_discover_sherpa_model_in_xdg_data_home(tmp_path: Path, monkeypatch: pyt
     assert found == (model_onnx, tokens_txt)
     assert discover_sherpa_model(str(model_onnx)) == (model_onnx, tokens_txt)
 
+    # An invalid explicit path must return None rather than silently falling through to auto-discovery
+    assert discover_sherpa_model(str(tmp_path / "does-not-exist")) is None
+    monkeypatch.setenv("OMADIVE_SHERPA_MODEL", str(tmp_path / "also-missing"))
+    assert discover_sherpa_model() is None
+
 
 @pytest.mark.asyncio
 async def test_sherpa_onnx_stt_decodes_wav_strips_sensevoice_tags_and_reuses_recognizer() -> None:
@@ -61,7 +72,7 @@ async def test_sherpa_onnx_stt_decodes_wav_strips_sensevoice_tags_and_reuses_rec
 
     class FakeStream:
         def __init__(self) -> None:
-            self.result = SimpleNamespace(text="<|de|><|NEUTRAL|><|Speech|>Wechsle auf Workspace 2")
+            self.result = SimpleNamespace(text="<|en|><|NEUTRAL|><|Speech|>Switch to workspace 2")
 
         def accept_waveform(self, sample_rate: int, samples: list[float]) -> None:
             seen_rates.append(sample_rate)
@@ -79,16 +90,39 @@ async def test_sherpa_onnx_stt_decodes_wav_strips_sensevoice_tags_and_reuses_rec
         factory_calls += 1
         return FakeRecognizer()
 
-    provider = SherpaOnnxSTTProvider(language="de", recognizer_factory=fake_factory)
+    provider = SherpaOnnxSTTProvider(language="en", recognizer_factory=fake_factory)
     wav = pcm_to_wav(_make_pcm_frame(4000, samples=1600), sample_rate=16000, channels=1)
 
-    t1 = await provider.transcribe(wav, language="de")
-    t2 = await provider.transcribe(wav, language="de")
-    assert t1 == "Wechsle auf Workspace 2"
-    assert t2 == "Wechsle auf Workspace 2"
+    t1 = await provider.transcribe(wav, language="en")
+    t2 = await provider.transcribe(wav, language="en")
+    assert t1 == "Switch to workspace 2"
+    assert t2 == "Switch to workspace 2"
     assert factory_calls == 1  # Loaded once and cached in memory
     assert seen_rates == [16000, 16000]
     assert seen_lengths == [1600, 1600]
+
+
+def test_sherpa_onnx_missing_package_hint_is_accurate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    model_dir = tmp_path / "sensevoice"
+    model_dir.mkdir()
+    (model_dir / "model.int8.onnx").write_bytes(b"fake")
+    (model_dir / "tokens.txt").write_text("a 0\n", encoding="utf-8")
+
+    import importlib
+
+    real_import = importlib.import_module
+
+    def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "sherpa_onnx":
+            raise ImportError("No module named 'sherpa_onnx'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib, "import_module", fake_import)
+    provider = SherpaOnnxSTTProvider(model_dir=str(model_dir))
+    with pytest.raises(RuntimeError) as exc_info:
+        provider._get_recognizer("en")
+    assert "uv pip install sherpa-onnx" in str(exc_info.value)
+    assert "omadive[local]" not in str(exc_info.value)
 
 
 @pytest.mark.asyncio
@@ -113,18 +147,22 @@ async def test_faster_whisper_stt_transcribes_segments_and_cleans_noise() -> Non
 
     provider = FasterWhisperSTTProvider(
         model="small",
-        language="en",
+        language="de_DE.UTF-8",
         initial_prompt="Omarchy, Hyprland",
         model_factory=fake_factory,
     )
     wav = pcm_to_wav(_make_pcm_frame(3000, samples=1600), sample_rate=16000, channels=1)
 
-    text = await provider.transcribe(wav, language="en")
+    text = await provider.transcribe(wav, language="en-US")
     assert text == "Open a terminal on workspace 2."
     assert factory_calls == 1
     assert seen_kwargs[0]["vad_filter"] is True
-    assert seen_kwargs[0]["language"] == "en"
+    assert seen_kwargs[0]["language"] == "de"
     assert seen_kwargs[0]["initial_prompt"] == "Omarchy, Hyprland"
+
+    provider_auto = FasterWhisperSTTProvider(language="auto", model_factory=fake_factory)
+    await provider_auto.transcribe(wav, language="auto")
+    assert "language" not in seen_kwargs[1]
 
 
 def test_stt_factory_supports_sherpa_faster_whisper_and_keeps_whisper_cli_default(
@@ -152,6 +190,15 @@ def test_stt_factory_supports_sherpa_faster_whisper_and_keeps_whisper_cli_defaul
     monkeypatch.setenv("OMADIVE_VAD_BACKEND", "invalid-vad")
     with pytest.raises(ValueError, match="OMADIVE_VAD_BACKEND"):
         load_config()
+    monkeypatch.delenv("OMADIVE_VAD_BACKEND", raising=False)
+
+    # Wake-word threshold & window env overrides + default model list
+    assert AudioConfig().wake_word_models == ["hey_jarvis"]
+    monkeypatch.setenv("OMADIVE_WAKE_WORD_THRESHOLD", "0.72")
+    monkeypatch.setenv("OMADIVE_WAKE_WORD_WINDOW_SECONDS", "12.5")
+    loaded = load_config()
+    assert loaded.audio.wake_word_threshold == pytest.approx(0.72)
+    assert loaded.audio.wake_word_window_seconds == pytest.approx(12.5)
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +248,13 @@ def test_silero_neural_vad_windows_512_samples_and_segments_utterance() -> None:
 
     with pytest.raises(ValueError, match="8000 Hz or 16000 Hz"):
         SileroSpeechDetector(sample_rate=44100, score_fn=fake_score)
+    with pytest.raises(ValueError, match="mono"):
+        SileroSpeechDetector(sample_rate=16000, channels=2, score_fn=fake_score)
+    with pytest.raises(ValueError, match="16000 Hz"):
+        WakeWordDetector(sample_rate=8000)
+    with pytest.raises(ValueError, match="mono"):
+        WakeWordDetector(sample_rate=16000, channels=2)
+    assert WakeWordDetector().models == ["hey_jarvis"]
 
 
 def test_wake_word_gate_blocks_all_audio_until_wake_phrase_and_disarms_after_command() -> None:
@@ -271,11 +325,110 @@ def test_wake_word_gate_blocks_all_audio_until_wake_phrase_and_disarms_after_com
     assert post_events == []
 
 
+def test_wake_word_short_blip_keeps_gate_open_and_disarm_resets_model_state() -> None:
+    now = [200.0]
+    wake_active = [False]
+    reset_calls = 0
+
+    class FakeOwwModel:
+        def reset(self) -> None:
+            nonlocal reset_calls
+            reset_calls += 1
+
+    def fake_predict(pcm: Any) -> dict[str, float]:
+        return {"hey_jarvis": 0.91 if wake_active[0] else 0.02}
+
+    wake_det = WakeWordDetector(
+        models=["hey_jarvis"],
+        threshold=0.5,
+        window_seconds=8.0,
+        cooldown_seconds=1.5,
+        predict_fn=fake_predict,
+        clock=lambda: now[0],
+    )
+    wake_det._model = FakeOwwModel()
+    cfg = AudioConfig(
+        sample_rate=16000,
+        frame_ms=20,
+        pre_roll_ms=40,
+        min_speech_ms=100,  # 5 frames minimum speech
+        silence_ms=80,      # 4 frames silence ends utterance
+        speech_threshold=300,
+        wake_word_enabled=True,
+    )
+    seg = SpeechSegmenter(cfg, wake_detector=wake_det)
+    loud = _make_pcm_frame(5000)
+    silent = _make_pcm_frame(0)
+
+    # Trigger wake word
+    wake_active[0] = True
+    evs: list[AudioEvent] = []
+    for _ in range(4):
+        evs.extend(seg.feed(loud))
+    assert any(e.kind == "wake_word" for e in evs)
+    assert wake_det.is_awake is True
+
+    # Short 2-frame (40ms) blip below min_speech_ms (100ms) followed by silence must NOT disarm wake gate!
+    wake_active[0] = False
+    blip_evs: list[AudioEvent] = []
+    for _ in range(2):
+        blip_evs.extend(seg.feed(loud))
+    for _ in range(6):
+        blip_evs.extend(seg.feed(silent))
+    assert not any(e.kind == "utterance" for e in blip_evs)
+    assert wake_det.is_awake is True
+    assert reset_calls == 0
+
+    # Real spoken command inside the wake window still captures an utterance and then disarms + resets model
+    now[0] += 1.0
+    cmd_evs: list[AudioEvent] = []
+    for _ in range(8):
+        cmd_evs.extend(seg.feed(loud))
+    for _ in range(6):
+        cmd_evs.extend(seg.feed(silent))
+    assert any(e.kind == "utterance" for e in cmd_evs)
+    assert wake_det.is_awake is False
+    assert reset_calls == 1
+
+
+def test_wake_word_window_timeout_emits_wake_timeout_event() -> None:
+    now = [300.0]
+    wake_active = [True]
+
+    def fake_predict(pcm: Any) -> dict[str, float]:
+        return {"hey_jarvis": 0.9 if wake_active[0] else 0.01}
+
+    wake_det = WakeWordDetector(
+        models=["hey_jarvis"],
+        threshold=0.5,
+        window_seconds=4.0,
+        predict_fn=fake_predict,
+        clock=lambda: now[0],
+    )
+    cfg = AudioConfig(sample_rate=16000, frame_ms=20, wake_word_enabled=True)
+    seg = SpeechSegmenter(cfg, wake_detector=wake_det)
+    loud = _make_pcm_frame(4000)
+    silent = _make_pcm_frame(0)
+
+    evs: list[AudioEvent] = []
+    for _ in range(4):
+        evs.extend(seg.feed(loud))
+    assert any(e.kind == "wake_word" for e in evs)
+
+    # Advance clock past wake window without speaking -> emits exactly one wake_timeout event
+    wake_active[0] = False
+    now[0] += 5.0
+    timeout_evs = seg.feed(silent)
+    assert [e.kind for e in timeout_evs] == ["wake_timeout"]
+    assert seg.feed(silent) == []
+
+
 @pytest.mark.asyncio
-async def test_daemon_handles_wake_word_event_and_keeps_ptt_default(tmp_path: Path) -> None:
+async def test_daemon_handles_wake_word_and_wake_timeout_and_keeps_ptt_default(tmp_path: Path) -> None:
     assert OmadiveConfig().audio.activation_mode == "ptt"
 
     osd_seen: list[str] = []
+    observed_states: list[str] = []
 
     class _StubLLM(LLMProvider):
         name = "stub"
@@ -286,7 +439,11 @@ async def test_daemon_handles_wake_word_event_and_keeps_ptt_default(tmp_path: Pa
 
     async def fake_stream(_cfg: AudioConfig):
         yield AudioEvent(kind="wake_word", wake_word="hey_omadive")
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.03)
+        observed_states.append(daemon.state)
+        yield AudioEvent(kind="wake_timeout")
+        await asyncio.sleep(0.03)
+        observed_states.append(daemon.state)
 
     cfg = OmadiveConfig(
         socket_path=tmp_path / "wake.sock",
@@ -304,9 +461,10 @@ async def test_daemon_handles_wake_word_event_and_keeps_ptt_default(tmp_path: Pa
         osd_runner=lambda msg, _icon: osd_seen.append(msg),
     )
     await daemon.start_listening()
-    await asyncio.sleep(0.1)
+    await asyncio.sleep(0.12)
     await daemon.stop_listening()
     assert any("hey_omadive" in m for m in osd_seen)
+    assert observed_states == ["speech", "listening"]
 
 
 # ---------------------------------------------------------------------------
@@ -356,3 +514,11 @@ def test_doctor_reports_sherpa_faster_whisper_silero_and_wake_word_status(
     checks_fw = {c.name: c for c in run_doctor(cfg_fw_ready)}
     assert checks_fw["local_stt"].status == "ok"
     assert "faster-whisper" in checks_fw["local_stt"].detail
+
+    # Missing custom wake-word model file path fails doctor cleanly
+    cfg_bad_wake = OmadiveConfig(
+        audio=AudioConfig(wake_word_enabled=True, wake_word_models=[str(tmp_path / "missing_wake.onnx")]),
+    )
+    checks_bad_wake = {c.name: c for c in run_doctor(cfg_bad_wake)}
+    assert checks_bad_wake["vad_and_wake_word"].status == "fail"
+    assert "missing_wake.onnx" in checks_bad_wake["vad_and_wake_word"].detail

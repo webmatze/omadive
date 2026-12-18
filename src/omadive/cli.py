@@ -17,7 +17,7 @@ from omadive import __version__
 from omadive.agent import ConfirmationRequest, DesktopAgent
 from omadive.audio.capture import stream_pipewire_utterances
 from omadive.audit import AuditLogger, read_audit_history
-from omadive.config import OmadiveConfig, load_config
+from omadive.config import STT_PROVIDERS, OmadiveConfig, load_config
 from omadive.daemon import OmadiveDaemon, send_daemon_command, watch_daemon_status
 from omadive.doctor import doctor_to_json, format_doctor_report, run_doctor
 from omadive.providers.factory import create_llm_provider, create_stt_provider
@@ -236,7 +236,15 @@ async def _cmd_listen_once(config: OmadiveConfig) -> int:
     print("Listening (speak your command now)...", file=sys.stderr, flush=True)
     try:
         async for event in stream_pipewire_utterances(config.audio):
-            if event.kind == "speech_start":
+            if event.kind == "wake_word":
+                print(
+                    f"Wake word detected ({event.wake_word or 'wake word'})...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            elif event.kind == "wake_timeout":
+                print("Wake window expired, waiting...", file=sys.stderr, flush=True)
+            elif event.kind == "speech_start":
                 print("Speech detected...", file=sys.stderr, flush=True)
             elif event.kind == "utterance":
                 print(f"Recorded audio ({event.duration_ms} ms), processing...", file=sys.stderr, flush=True)
@@ -537,16 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prov.add_argument("--model", default=None, help="Optional model name override")
     p_prov.add_argument(
         "--stt",
-        choices=[
-            "auto",
-            "native",
-            "whisper-cli",
-            "whisper-local",
-            "sherpa-onnx",
-            "sensevoice",
-            "faster-whisper",
-            "openai-whisper",
-        ],
+        choices=list(STT_PROVIDERS),
         default=None,
         help="Optional STT provider override",
     )

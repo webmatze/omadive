@@ -857,6 +857,14 @@ class OmadiveDaemon:
                         label = event.wake_word or "wake word"
                         self._set_state("speech", detail=f"Wake word ({label}) — speak now...")
                         self._notify_osd(f"Omadive: Listening ({label})...")
+                elif event.kind == "wake_timeout":
+                    if (
+                        not self._is_tts_active_or_tail()
+                        and self._pending_confirmation is None
+                        and (self._active_run_task is None or self._active_run_task.done())
+                        and self.state == "speech"
+                    ):
+                        self._set_state("listening", detail="Listening...")
                 elif event.kind == "speech_start":
                     if (
                         not self._is_tts_active_or_tail()

@@ -246,13 +246,50 @@ def _decode_wav_to_float32_mono(wav_bytes: bytes) -> tuple[list[float], int]:
     return [s / 32768.0 for s in pcm], sample_rate
 
 
+def _normalize_iso_language(raw: str | None) -> str | None:
+    """Normalize locale strings (e.g. 'de_DE.UTF-8', 'en-US') to a lowercase ISO language code."""
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    cleaned = cleaned.split(".", 1)[0].split("@", 1)[0]
+    primary = re.split(r"[-_]", cleaned, maxsplit=1)[0].strip().lower()
+    if not primary or primary == "auto":
+        return None
+    return primary
+
+
+def _resolve_sherpa_candidate(cand: Path, *, allow_any_onnx: bool) -> tuple[Path, Path] | None:
+    if cand.is_file() and cand.suffix == ".onnx":
+        tokens = cand.parent / "tokens.txt"
+        if tokens.is_file():
+            return cand, tokens
+        return None
+    if not cand.is_dir():
+        return None
+    tokens = cand / "tokens.txt"
+    if not tokens.is_file():
+        return None
+    for model_name in ("model.int8.onnx", "model.onnx"):
+        model_file = cand / model_name
+        if model_file.is_file():
+            return model_file, tokens
+    if allow_any_onnx:
+        for model_file in sorted(cand.glob("*.onnx")):
+            if model_file.is_file():
+                return model_file, tokens
+    return None
+
+
 def discover_sherpa_model(explicit_dir: str | None = None) -> tuple[Path, Path] | None:
     """Locate a local sherpa-onnx SenseVoice model directory containing `(model_onnx, tokens_txt)`."""
-    candidates: list[Path] = []
-    if explicit_dir:
-        candidates.append(Path(explicit_dir).expanduser())
-    if env_dir := os.environ.get("OMADIVE_SHERPA_MODEL"):
-        candidates.append(Path(env_dir).expanduser())
+    explicit = (explicit_dir or "").strip()
+    env_dir = (os.environ.get("OMADIVE_SHERPA_MODEL") or "").strip()
+    if explicit or env_dir:
+        # When an explicit model path is configured, validate only that path and never silently fall back.
+        target = Path(explicit or env_dir).expanduser()
+        return _resolve_sherpa_candidate(target, allow_any_onnx=True)
 
     xdg_data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
     search_roots = [
@@ -263,32 +300,15 @@ def discover_sherpa_model(explicit_dir: str | None = None) -> tuple[Path, Path] 
     for root in search_roots:
         if not root.is_dir():
             continue
-        candidates.append(root)
+        if found := _resolve_sherpa_candidate(root, allow_any_onnx=False):
+            return found
         try:
             for sub in sorted(root.iterdir()):
-                if sub.is_dir() and any(tok in sub.name.lower() for tok in ("sense-voice", "sensevoice", "sherpa")):
-                    candidates.append(sub)
+                if sub.is_dir() and any(tok in sub.name.lower() for tok in ("sense-voice", "sensevoice")):
+                    if found := _resolve_sherpa_candidate(sub, allow_any_onnx=False):
+                        return found
         except OSError:
             continue
-
-    for cand in candidates:
-        if cand.is_file() and cand.suffix == ".onnx":
-            tokens = cand.parent / "tokens.txt"
-            if tokens.is_file():
-                return cand, tokens
-            continue
-        if not cand.is_dir():
-            continue
-        tokens = cand / "tokens.txt"
-        if not tokens.is_file():
-            continue
-        for model_name in ("model.int8.onnx", "model.onnx"):
-            model_file = cand / model_name
-            if model_file.is_file():
-                return model_file, tokens
-        for model_file in sorted(cand.glob("*.onnx")):
-            if model_file.is_file():
-                return model_file, tokens
     return None
 
 
@@ -336,12 +356,13 @@ class SherpaOnnxSTTProvider(STTProvider):
         except ImportError as exc:
             raise RuntimeError(
                 "The 'sherpa-onnx' STT backend requires the optional `sherpa-onnx` package. "
-                "Install it with `uv pip install sherpa-onnx` (or `pip install 'omadive[local]'`)."
+                "Install it with `uv pip install sherpa-onnx`."
             ) from exc
 
-        lang = (self.default_language or language or "auto").strip().lower()
+        lang = _normalize_iso_language(self.default_language or language) or "auto"
         if lang not in {"auto", "zh", "en", "yue", "ja", "ko"}:
-            # SenseVoice supports auto language detection (incl. German/English) best via "auto"
+            # SenseVoice-Small officially supports zh, en, yue, ja, and ko; fall back to "auto"
+            # (for German or broader multilingual recognition, use `faster-whisper` or `whisper-cli`).
             lang = "auto"
 
         self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
@@ -430,8 +451,8 @@ class FasterWhisperSTTProvider(STTProvider):
         with self._lock:
             model = self._get_model()
             kwargs: dict[str, Any] = {"vad_filter": True}
-            lang = (self.default_language or language or "").strip()
-            if lang and lang.lower() != "auto":
+            lang = _normalize_iso_language(self.default_language or language)
+            if lang:
                 kwargs["language"] = lang
             if self.initial_prompt and self.initial_prompt.strip():
                 kwargs["initial_prompt"] = self.initial_prompt.strip()

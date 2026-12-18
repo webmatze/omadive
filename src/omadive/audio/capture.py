@@ -43,7 +43,7 @@ def pcm_to_wav(pcm_bytes: bytes, *, sample_rate: int = 16000, channels: int = 1)
 class AudioEvent:
     """Event emitted by the speech segmenter / audio capture stream."""
 
-    kind: Literal["wake_word", "speech_start", "utterance"]
+    kind: Literal["wake_word", "wake_timeout", "speech_start", "utterance"]
     wav_bytes: bytes = b""
     duration_ms: int = 0
     wake_word: str = ""
@@ -74,6 +74,7 @@ class SpeechSegmenter:
         self._speech_frames: list[bytes] = []
         self._active_speech_count: int = 0
         self._trailing_silence: int = 0
+        self._wake_window_open: bool = False
 
     def reset(self) -> None:
         self._pre_roll.clear()
@@ -81,6 +82,7 @@ class SpeechSegmenter:
         self._speech_frames.clear()
         self._active_speech_count = 0
         self._trailing_silence = 0
+        self._wake_window_open = False
         if self._speech_detector is not None and hasattr(self._speech_detector, "reset"):
             self._speech_detector.reset()
         if self._wake_detector is not None and hasattr(self._wake_detector, "reset"):
@@ -104,6 +106,9 @@ class SpeechSegmenter:
 
         # Optional local wake-word gate: discard all audio locally until the wake phrase fires
         if self._wake_detector is not None and not self._in_speech and not self._wake_detector.is_awake:
+            if self._wake_window_open:
+                self._wake_window_open = False
+                events.append(AudioEvent(kind="wake_timeout"))
             hit = self._wake_detector.feed(pcm_frame)
             if hit is None:
                 if self._speech_detector is None:
@@ -114,6 +119,7 @@ class SpeechSegmenter:
                 return events
             self._pre_roll.clear()
             self._noise_floor = min(self._noise_floor, float(self.config.speech_threshold) * 0.5)
+            self._wake_window_open = True
             events.append(AudioEvent(kind="wake_word", wake_word=hit.word))
             return events
 
@@ -186,11 +192,14 @@ class SpeechSegmenter:
         self._pre_roll.clear()
         if self._speech_detector is not None and hasattr(self._speech_detector, "reset"):
             self._speech_detector.reset()
-        if self._wake_detector is not None and hasattr(self._wake_detector, "disarm"):
-            self._wake_detector.disarm()
 
         if speech_count < self._min_speech_frames:
+            # Too-short blip (e.g. wake-phrase tail or key click): keep the wake gate open for the real command!
             return None
+
+        if self._wake_detector is not None and hasattr(self._wake_detector, "disarm"):
+            self._wake_detector.disarm()
+            self._wake_window_open = False
 
         pcm = b"".join(frames)
         wav = pcm_to_wav(
@@ -286,8 +295,10 @@ async def stream_pipewire_utterances(config: AudioConfig) -> AsyncIterator[Audio
     """Capture live audio from PipeWire (`pw-record --raw` or `parec --raw`) and yield speech events."""
     from omadive.audio.vad import create_speech_detector, create_wake_word_detector
 
-    speech_detector = create_speech_detector(config)
-    wake_detector = create_wake_word_detector(config)
+    # Load optional neural VAD / wake-word models off the event loop so daemon IPC stays responsive
+    speech_detector = await asyncio.to_thread(create_speech_detector, config)
+    wake_detector = await asyncio.to_thread(create_wake_word_detector, config)
+    use_thread_feed = speech_detector is not None or wake_detector is not None
     segmenter = SpeechSegmenter(
         config,
         speech_detector=speech_detector,
@@ -311,7 +322,12 @@ async def stream_pipewire_utterances(config: AudioConfig) -> AsyncIterator[Audio
     try:
         while True:
             chunk = await proc.stdout.readexactly(segmenter.frame_bytes)
-            for event in segmenter.feed(chunk):
+            events = (
+                await asyncio.to_thread(segmenter.feed, chunk)
+                if use_thread_feed
+                else segmenter.feed(chunk)
+            )
+            for event in events:
                 yield event
     except asyncio.IncompleteReadError:
         trailing = segmenter.flush()
