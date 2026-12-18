@@ -18,10 +18,14 @@ from omadive.audio.capture import (
     AudioEvent,
     PushToTalkClip,
     PushToTalkRecorder,
+    stream_pipewire_pcm,
     stream_pipewire_utterances,
 )
+from omadive.audio.playback import PipeWireAudioPlayer
 from omadive.config import DEFAULT_PROVIDER_MODELS, AudioConfig, OmadiveConfig
+from omadive.live import AudioPlayerFactory, LiveVoiceController, PcmStreamFactory
 from omadive.providers.factory import create_llm_provider, create_stt_provider
+from omadive.providers.realtime import RealtimeSession, create_realtime_session
 from omadive.tools import ToolRegistry, create_default_registry
 from omadive.tools.pointer import OverlayTarget, set_overlay_callback
 
@@ -42,6 +46,9 @@ class OmadiveDaemon:
         ptt_recorder_factory: PTTRecorderFactory = PushToTalkRecorder,
         osd_runner: Callable[[str, str | None], Any] | None = None,
         tts_runner: Callable[[str, str | None], Any] | None = None,
+        realtime_session_factory: Callable[[OmadiveConfig], RealtimeSession] = create_realtime_session,
+        pcm_stream_factory: PcmStreamFactory = stream_pipewire_pcm,
+        audio_player_factory: AudioPlayerFactory = PipeWireAudioPlayer,
     ) -> None:
         self.config = config
         self._initial_provider_config = config.provider.model_copy(deep=True)
@@ -57,6 +64,9 @@ class OmadiveDaemon:
         self._ptt_recorder_factory = ptt_recorder_factory
         self._osd_runner = osd_runner
         self._tts_runner = tts_runner
+        self._realtime_session_factory = realtime_session_factory
+        self._pcm_stream_factory = pcm_stream_factory
+        self._audio_player_factory = audio_player_factory
 
         self.active: bool = False
         self.state: str = "off"
@@ -67,6 +77,8 @@ class OmadiveDaemon:
         self.updated_at: float = time.time()
 
         self._voice_task: asyncio.Task[None] | None = None
+        self._live_task: asyncio.Task[None] | None = None
+        self._live_controller: LiveVoiceController | None = None
         self._active_run_task: asyncio.Task[Any] | None = None
         self._ptt_recorder: Any | None = None
         self._ptt_forced: bool = False
@@ -84,6 +96,8 @@ class OmadiveDaemon:
     def _idle_active_state(self) -> tuple[str, str]:
         if self.config.audio.activation_mode == "ptt":
             return "armed", "Ready (hold Push-to-Talk)"
+        if self.config.audio.activation_mode == "live":
+            return "live", "Live streaming..."
         return "listening", "Listening..."
 
     def snapshot(self) -> dict[str, Any]:
@@ -465,6 +479,14 @@ class OmadiveDaemon:
         if getattr(llm, "model", None) and self.config.provider.model == "auto":
             self.config.provider.model = str(getattr(llm, "model"))
 
+        if self.active and self.config.audio.activation_mode == "live":
+            # Verify the new provider supports live streaming before restarting the live session
+            try:
+                _ = self._realtime_session_factory(self.config)
+            except Exception:
+                self.config.provider = prev_cfg
+                raise
+
         self._agent = DesktopAgent(
             config=self.config,
             registry=self.registry,
@@ -475,6 +497,9 @@ class OmadiveDaemon:
             memory=self._memory,
         )
         detail = f"Provider switched to {norm}/{self.config.provider.model}"
+        if self.active and self.config.audio.activation_mode == "live":
+            await self.stop_listening()
+            await self.start_listening()
         self._set_state(self.state, detail=detail, last_error="")
         self._notify_osd(detail)
         return self.snapshot()
@@ -494,6 +519,9 @@ class OmadiveDaemon:
 
         await self._stop_tts()
 
+        if self._live_controller is not None:
+            await self._live_controller.abort()
+
         if self._active_run_task and not self._active_run_task.done():
             self._active_run_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -509,11 +537,16 @@ class OmadiveDaemon:
         if self.active:
             if self.config.audio.activation_mode == "ptt":
                 return self.snapshot()
+            if self.config.audio.activation_mode == "live" and self._live_task and not self._live_task.done():
+                return self.snapshot()
             if self._voice_task and not self._voice_task.done():
                 return self.snapshot()
 
         try:
-            self._ensure_agent()
+            agent = self._ensure_agent()
+            live_session: RealtimeSession | None = None
+            if self.config.audio.activation_mode == "live":
+                live_session = self._realtime_session_factory(self.config)
         except Exception as exc:
             self.active = False
             self._set_state("error", detail=str(exc), last_error=str(exc))
@@ -523,10 +556,43 @@ class OmadiveDaemon:
         self.last_error = ""
         if self.config.audio.activation_mode == "ptt":
             self._set_state("armed", detail="Ready (hold Push-to-Talk)")
+        elif self.config.audio.activation_mode == "live":
+            assert live_session is not None
+            self._live_controller = LiveVoiceController(
+                config=self.config,
+                agent=agent,
+                session=live_session,
+                pcm_stream_factory=self._pcm_stream_factory,
+                audio_player_factory=self._audio_player_factory,
+                on_state=self._set_state,
+                on_osd=self._notify_osd,
+            )
+            self._set_state("live", detail=f"Connecting live ({live_session.name})...")
+            self._live_task = asyncio.create_task(self._live_loop(), name="omadive-live-loop")
         else:
             self._set_state("listening", detail="Listening...")
             self._voice_task = asyncio.create_task(self._voice_loop(), name="omadive-voice-loop")
         return self.snapshot()
+
+    async def _live_loop(self) -> None:
+        controller = self._live_controller
+        if controller is None:
+            return
+        try:
+            await controller.run()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.active = False
+            self._set_state("error", detail=str(exc), last_error=str(exc))
+        else:
+            # If the remote live session or mic stream closed cleanly on its own, do not stay falsely active!
+            if self.active and self._live_controller is controller:
+                self.active = False
+                self._set_state("off", detail="Live session ended")
+        finally:
+            if self._live_controller is controller:
+                self._live_controller = None
 
     async def stop_listening(self) -> dict[str, Any]:
         self.active = False
@@ -555,6 +621,16 @@ class OmadiveDaemon:
                 await self._voice_task
         self._voice_task = None
 
+        if self._live_task and not self._live_task.done():
+            self._live_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._live_task
+        self._live_task = None
+        if self._live_controller is not None:
+            with contextlib.suppress(Exception):
+                await self._live_controller.close()
+            self._live_controller = None
+
         self._set_state("off", detail="Inactive")
         return self.snapshot()
 
@@ -565,8 +641,8 @@ class OmadiveDaemon:
 
     async def set_mode(self, mode: str) -> dict[str, Any]:
         norm = mode.strip().lower()
-        if norm not in {"ptt", "vad"}:
-            raise ValueError(f"Unsupported activation mode '{mode}'. Use 'ptt' or 'vad'.")
+        if norm not in {"ptt", "vad", "live"}:
+            raise ValueError(f"Unsupported activation mode '{mode}'. Use 'ptt', 'vad', or 'live'.")
         was_active = self.active
         if was_active:
             await self.stop_listening()
@@ -905,6 +981,26 @@ class OmadiveDaemon:
             elif cmd == "clear_memory":
                 self._memory.clear()
                 await self._write_json(writer, {"ok": True, "status": self.snapshot()})
+            elif cmd == "live_frame":
+                if self._live_controller is None:
+                    await self._write_json(
+                        writer,
+                        {"ok": False, "error": "No active live streaming session.", "status": self.snapshot()},
+                    )
+                else:
+                    scope = str(req.get("scope", "active_window"))
+                    cap = await self.registry.execute("capture_screen", {"scope": scope})
+                    if cap.ok and cap.image_bytes:
+                        await self._live_controller.send_screen_frame(
+                            cap.image_bytes,
+                            mime_type=cap.image_mime_type,
+                        )
+                        await self._write_json(writer, {"ok": True, "status": self.snapshot()})
+                    else:
+                        await self._write_json(
+                            writer,
+                            {"ok": False, "error": cap.error or "Screen capture failed.", "status": self.snapshot()},
+                        )
             elif cmd == "text":
                 text = str(req.get("text", ""))
                 req_dry_run = bool(req.get("dry_run")) if req.get("dry_run") is not None else False

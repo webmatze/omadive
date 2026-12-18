@@ -21,7 +21,8 @@ makedepends=(
   'python-hatchling'
 )
 optdepends=(
-  'python-google-genai: Google Gemini LLM and native audio provider'
+  'python-google-genai: Google Gemini LLM, native audio, and Gemini Live provider'
+  'python-websockets: OpenAI Realtime streaming voice mode'
   'python-mcp: built-in MCP server (omadive mcp)'
   'whisper.cpp: local offline speech-to-text via whisper-cli'
   'ollama: local offline LLM execution'

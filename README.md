@@ -224,9 +224,13 @@ language = "en" # "en", "de", "auto", etc.
 provider = "gemini"
 model = "gemini-3.5-flash-lite"
 temperature = 0.1
+# Optional real-time bidirectional streaming (`omadive mode live`) settings:
+# live_model = "gemini-2.5-flash-native-audio-preview-12-2025"  # or "gpt-realtime" for OpenAI
+# live_voice = "alloy"   # Optional voice override (OpenAI defaults to "alloy"; omit for Gemini's default voice)
+# live_audio_output = true  # Tip: use headphones or PipeWire AEC so speaker output doesn't trigger barge-in
 
 [audio]
-activation_mode = "ptt" # "ptt" (Push-to-Talk, default) | "vad" (always-on)
+activation_mode = "ptt" # "ptt" (Push-to-Talk, default) | "vad" (always-on) | "live" (full-duplex streaming)
 ptt_min_ms = 350        # Discard accidental taps shorter than 350 ms
 ptt_require_speech = true
 backend = "pw-record"   # "pw-record" (PipeWire native) | "parec" (pipewire-pulse)
@@ -286,6 +290,11 @@ omadive doctor
 omadive provider ollama --model qwen2.5:7b --stt whisper-cli
 omadive provider omarchy --stt whisper-cli
 omadive provider gemini
+
+# Switch activation mode live (PTT default, always-on VAD, or full-duplex Live streaming with barge-in)
+omadive mode ptt
+omadive mode vad
+omadive mode live
 
 # Toggle optional spoken replies (`omarchy voice say`) live
 omadive tts on
@@ -372,7 +381,7 @@ systemctl --user enable --now omadive.service
 - [x] **GitHub Actions CI & Offline Evaluation Suite** ([#13](https://github.com/webmatze/omadive/issues/13))
 - [x] **Quickshell Quick-Settings Popup & Optional `omarchy voice say` TTS** ([#11](https://github.com/webmatze/omadive/issues/11))
 - [x] **XDG `.desktop` App Allowlist, OpenAI Reasoning Models & Audit Log Rotation** ([#12](https://github.com/webmatze/omadive/issues/12))
-- [ ] **Real-Time Bidirectional Voice:** Gemini Live API & OpenAI Realtime API with instant barge-in ([#4](https://github.com/webmatze/omadive/issues/4))
+- [x] **Real-Time Bidirectional Voice:** Gemini Live API & OpenAI Realtime API with instant barge-in (`omadive mode live`) ([#4](https://github.com/webmatze/omadive/issues/4))
 - [ ] **Streaming Local ASR (`sherpa-onnx` / `SenseVoice-Small`) & Neural VAD / Wake Word** ([#7](https://github.com/webmatze/omadive/issues/7), [#8](https://github.com/webmatze/omadive/issues/8))
 - [ ] **Coding-Agent Handoff Tool & Pluggable Live Vision-Motor Workers (`Dexter-1 0.8B`)** ([#6](https://github.com/webmatze/omadive/issues/6), [#9](https://github.com/webmatze/omadive/issues/9))
 

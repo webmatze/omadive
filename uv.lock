@@ -1106,6 +1106,7 @@ dependencies = [
     { name = "google-genai" },
     { name = "mcp" },
     { name = "pydantic" },
+    { name = "websockets" },
 ]
 
 [package.optional-dependencies]
@@ -1135,6 +1136,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.10.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.25.0" },
+    { name = "websockets", specifier = ">=14.0" },
 ]
 provides-extras = ["dev", "openai", "anthropic", "local"]
 
