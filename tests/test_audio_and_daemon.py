@@ -22,7 +22,7 @@ from omadive.audio.capture import (
     frame_rms,
     pcm_to_wav,
 )
-from omadive.config import AudioConfig, OmadiveConfig
+from omadive.config import AudioConfig, FastPathConfig, OmadiveConfig
 from omadive.daemon import OmadiveDaemon, send_daemon_command
 from omadive.providers.base import LLMProvider, Message, ProviderTurn, ToolCall
 from omadive.tools import ToolRegistry, ToolRisk
@@ -136,7 +136,11 @@ class StubLLM(LLMProvider):
 @pytest.mark.asyncio
 async def test_daemon_socket_toggle_text_subscribe_and_voice(tmp_path: Path) -> None:
     sock_path = tmp_path / "omadive.sock"
-    cfg = OmadiveConfig(socket_path=sock_path, audio=AudioConfig(activation_mode="vad"))
+    cfg = OmadiveConfig(
+        socket_path=sock_path,
+        audio=AudioConfig(activation_mode="vad"),
+        fast_path=FastPathConfig(enabled=False),
+    )
 
     reg = ToolRegistry()
     calls: list[str] = []

@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test & Validate (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Run pytest (unit, integration & offline eval suite)
+        run: uv run pytest -v
+
+      - name: Validate plugin manifests & CLI smoke check
+        run: |
+          uv run python -c "import json, pathlib; [json.loads(pathlib.Path(p).read_text()) for p in ('manifest.json', 'plugin/omadive/manifest.json')]"
+          uv run omadive --version
+          uv run omadive tools | wc -l

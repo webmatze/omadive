@@ -31,7 +31,13 @@ def _plugin_source_dir() -> Path:
     repo_candidate = Path(__file__).resolve().parents[2] / "plugin" / "omadive"
     if repo_candidate.is_dir():
         return repo_candidate
-    raise FileNotFoundError(f"Could not locate Omarchy plugin directory at {repo_candidate}")
+    # System/AUR packaged layout
+    system_candidate = Path("/usr/share/omadive/plugin/omadive")
+    if system_candidate.is_dir():
+        return system_candidate
+    raise FileNotFoundError(
+        f"Could not locate Omarchy plugin directory at {repo_candidate} or {system_candidate}"
+    )
 
 
 def _spawn_background_daemon(config: OmadiveConfig) -> None:
@@ -341,6 +347,101 @@ def _cmd_install_plugin(*, enable: bool, copy: bool) -> int:
     return 0
 
 
+_WHISPER_MODEL_URLS: dict[str, tuple[str, str]] = {
+    "base": (
+        "ggml-base.bin",
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
+    ),
+    "turbo": (
+        "ggml-large-v3-turbo-q5_0.bin",
+        "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+    ),
+}
+
+
+def _cmd_setup(
+    config: OmadiveConfig,
+    *,
+    skip_plugin: bool = False,
+    copy_plugin: bool = False,
+    install_service: bool = False,
+    download_whisper: str | None = None,
+) -> int:
+    """Guided setup helper for Omarchy: plugin install, optional systemd/whisper setup, Hyprland binds, and doctor."""
+    print("=== Omadive Setup for Omarchy ===\n")
+
+    # 1. Ensure ~/.config/omadive exists
+    xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    omadive_cfg_dir = xdg_cfg / "omadive"
+    omadive_cfg_dir.mkdir(parents=True, exist_ok=True)
+    env_file = omadive_cfg_dir / ".env"
+    if not env_file.exists():
+        env_file.write_text(
+            "# Omadive environment configuration\n"
+            "# OMADIVE_PROVIDER=gemini\n"
+            "# GEMINI_API_KEY=\n"
+            "# OMADIVE_STT_PROVIDER=auto\n"
+            "# OMADIVE_MODE=ptt\n",
+            encoding="utf-8",
+        )
+        os.chmod(env_file, 0o600)
+        print(f"Created starter env file: {env_file} (0600)")
+
+    # 2. Install & enable Omarchy bar widget plugin
+    if not skip_plugin:
+        try:
+            _cmd_install_plugin(enable=True, copy=copy_plugin)
+        except Exception as exc:
+            print(f"Warning: could not install Omarchy plugin automatically: {exc}", file=sys.stderr)
+
+    # 3. Optional systemd user service
+    if install_service:
+        service_src = Path(__file__).resolve().parents[2] / "contrib" / "omadive.service"
+        if not service_src.is_file():
+            service_src = Path("/usr/lib/systemd/user/omadive.service")
+        if service_src.is_file():
+            systemd_dir = xdg_cfg / "systemd" / "user"
+            systemd_dir.mkdir(parents=True, exist_ok=True)
+            target_unit = systemd_dir / "omadive.service"
+            shutil.copy2(service_src, target_unit)
+            print(f"Installed systemd user service: {target_unit}")
+            if systemctl := shutil.which("systemctl"):
+                subprocess.run([systemctl, "--user", "daemon-reload"], check=False)
+                subprocess.run([systemctl, "--user", "enable", "--now", "omadive.service"], check=False)
+        else:
+            print("Warning: omadive.service template not found.", file=sys.stderr)
+
+    # 4. Optional local whisper.cpp model download
+    if download_whisper:
+        filename, url = _WHISPER_MODEL_URLS[download_whisper]
+        xdg_data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+        models_dir = xdg_data / "omadive" / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        dest = models_dir / filename
+        if dest.is_file():
+            print(f"Whisper model already present: {dest}")
+        elif curl := shutil.which("curl"):
+            print(f"Downloading {filename} to {dest} ...")
+            rc = subprocess.run([curl, "-fL", url, "-o", str(dest)], check=False).returncode
+            if rc != 0:
+                print(f"Warning: failed to download {url} (exit {rc})", file=sys.stderr)
+        else:
+            print(f"curl not found; download manually from {url} to {dest}", file=sys.stderr)
+
+    # 5. Print ready-to-paste Hyprland Lua Push-to-Talk bindings
+    omadive_bin = shutil.which("omadive") or "omadive"
+    print("\n--- Add Push-to-Talk binds to ~/.config/hypr/hyprland.lua ---")
+    print(f'hl.bind("F9", hl.dsp.exec_cmd("{omadive_bin} ptt-start"))')
+    print(f'hl.bind("F9", hl.dsp.exec_cmd("{omadive_bin} ptt-stop"), {{ release = true }})')
+    print(f'hl.bind("ALT + SPACE", hl.dsp.exec_cmd("{omadive_bin} ptt-start"))')
+    print(f'hl.bind("ALT + SPACE", hl.dsp.exec_cmd("{omadive_bin} ptt-stop"), {{ release = true }})')
+    print(f'hl.bind("SUPER + Escape", hl.dsp.exec_cmd("{omadive_bin} abort"))')
+    print("-------------------------------------------------------------\n")
+
+    # 6. Run readiness doctor
+    return _cmd_doctor(config, as_json=False)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="omadive",
@@ -459,6 +560,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--enable", action="store_true", help="Run 'omarchy plugin enable omadive'")
     p_install.add_argument("--copy", action="store_true", help="Copy files instead of symlinking")
 
+    p_setup = sub.add_parser("setup", help="One-command setup: Omarchy plugin, optional whisper model & systemd, Hyprland binds, and doctor")
+    p_setup.add_argument("--skip-plugin", action="store_true", help="Skip installing/enabling the Omarchy bar plugin")
+    p_setup.add_argument("--copy-plugin", action="store_true", help="Copy plugin files instead of symlinking")
+    p_setup.add_argument("--install-service", action="store_true", help="Install and enable systemd user unit")
+    p_setup.add_argument(
+        "--download-whisper",
+        choices=["base", "turbo"],
+        default=None,
+        help="Download a local whisper.cpp GGML model (base ~140MB or turbo ~574MB)",
+    )
+
     return parser
 
 
@@ -482,6 +594,14 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_history(config, limit=args.limit, as_json=args.json)
     if args.command == "install-plugin":
         return _cmd_install_plugin(enable=args.enable, copy=args.copy)
+    if args.command == "setup":
+        return _cmd_setup(
+            config,
+            skip_plugin=args.skip_plugin,
+            copy_plugin=args.copy_plugin,
+            install_service=args.install_service,
+            download_whisper=args.download_whisper,
+        )
     if args.command == "daemon":
         return asyncio.run(_cmd_daemon(config))
     if args.command in {"toggle", "start"}:

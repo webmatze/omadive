@@ -13,6 +13,7 @@ from typing import Any
 
 from omadive.audit import AuditLogger
 from omadive.config import OmadiveConfig
+from omadive.fast_path import FastPathMatch, FastPathRouter
 from omadive.providers.base import LLMProvider, Message, STTProvider, ToolResponse
 from omadive.tools.pointer import is_preview_only_mode, resolve_target_coordinates
 from omadive.tools.registry import ToolRegistry, ToolResult, ToolRisk
@@ -150,6 +151,7 @@ class DesktopAgent:
             config.safety.audit_log_path,
             enabled=config.safety.audit_log,
         )
+        self.fast_path = FastPathRouter(config.fast_path)
 
     async def _emit(self, event: AgentEvent) -> None:
         if self.on_event is not None:
@@ -175,6 +177,127 @@ class DesktopAgent:
             return True, f"Destructive tool '{tool_name}' requires local confirmation."
         return False, ""
 
+    async def _run_fast_path(
+        self,
+        match: FastPathMatch,
+        *,
+        command_text: str,
+        source: str,
+        dry_run_override: bool | None = None,
+        preview_only: bool = False,
+    ) -> AgentRunResult:
+        """Execute a deterministic local fast-path match with full safety gates, memory, and audit logging."""
+        started = time.monotonic()
+        dry_run = (self.config.safety.mode == "dry-run") or bool(dry_run_override)
+        effective_preview = bool(preview_only) or is_preview_only_mode()
+        allow_destructive = self.config.safety.allow_close_window or self.config.safety.mode == "permissive"
+        executed_actions: list[dict[str, Any]] = []
+        all_ok = True
+        first_err: str | None = None
+
+        try:
+            for tool_name, raw_args in match.actions:
+                exec_args = dict(raw_args)
+                tool_dry_run = dry_run
+                if effective_preview:
+                    if tool_name in {"move_mouse", "click_at", "drag_mouse", "scroll_at"}:
+                        exec_args["preview_only"] = True
+                    elif tool_name != "show_target_overlay":
+                        tool_dry_run = True
+
+                needs_confirm, reason = self._needs_confirmation(
+                    tool_name,
+                    dry_run=tool_dry_run or bool(exec_args.get("preview_only")),
+                )
+                if needs_confirm:
+                    if self.on_confirm is None:
+                        result = ToolResult(
+                            ok=False,
+                            tool=tool_name,
+                            error=f"Tool '{tool_name}' requires local confirmation, but no confirmation handler is active.",
+                        )
+                    else:
+                        spec = self.registry.get(tool_name)
+                        req = ConfirmationRequest(
+                            id=uuid.uuid4().hex[:8],
+                            tool=tool_name,
+                            arguments=dict(exec_args),
+                            risk=spec.risk.value if spec else "action",
+                            reason=reason,
+                            timeout_seconds=self.config.safety.confirm_timeout_seconds,
+                        )
+                        await self._emit(AgentEvent(state="confirming", detail=f"Confirm {tool_name}?", tool=tool_name))
+                        approved = await self.on_confirm(req)
+                        if approved:
+                            await self._emit(AgentEvent(state="executing", detail=f"Fast-path {tool_name}...", tool=tool_name))
+                            result = await self.registry.execute(
+                                tool_name,
+                                exec_args,
+                                dry_run=tool_dry_run,
+                                allow_destructive=allow_destructive,
+                            )
+                        else:
+                            result = ToolResult(
+                                ok=False,
+                                tool=tool_name,
+                                error=f"Action '{tool_name}' was rejected or timed out at local confirmation gate.",
+                            )
+                else:
+                    await self._emit(AgentEvent(state="executing", detail=f"Fast-path {tool_name}...", tool=tool_name))
+                    result = await self.registry.execute(
+                        tool_name,
+                        exec_args,
+                        dry_run=tool_dry_run,
+                        allow_destructive=allow_destructive,
+                    )
+
+                executed_actions.append(result.to_dict())
+                if not result.ok:
+                    all_ok = False
+                    first_err = first_err or result.error
+        except asyncio.CancelledError:
+            duration_ms = int((time.monotonic() - started) * 1000)
+            self.audit.record(
+                source=source,
+                provider="fast-path",
+                model=match.rule,
+                command=command_text,
+                actions=executed_actions,
+                ok=False,
+                error="Aborted",
+                duration_ms=duration_ms,
+            )
+            raise
+
+        duration_ms = int((time.monotonic() - started) * 1000)
+        reply = match.reply if all_ok else f"Failed: {first_err}"
+        self.memory.add(
+            MemoryTurn(
+                command=command_text,
+                actions=[str(a.get("tool", "")) for a in executed_actions if a.get("tool")],
+                reply=reply,
+                ok=all_ok,
+            )
+        )
+        self.audit.record(
+            source=source,
+            provider="fast-path",
+            model=match.rule,
+            command=command_text,
+            actions=executed_actions,
+            reply=reply,
+            ok=all_ok,
+            error=first_err,
+            duration_ms=duration_ms,
+        )
+        return AgentRunResult(
+            ok=all_ok,
+            reply=reply,
+            actions=executed_actions,
+            error=first_err,
+            transcript=command_text if source == "voice" else None,
+        )
+
     async def run_text(
         self,
         command_text: str,
@@ -187,6 +310,17 @@ class DesktopAgent:
         text = command_text.strip()
         if not text:
             return AgentRunResult(ok=True, reply="", noop=True)
+
+        # Tier 0: Local <30ms deterministic fast-path (skips snapshot + LLM roundtrip)
+        if fp_match := self.fast_path.match(text):
+            if all(self.registry.get(t) is not None for t, _ in fp_match.actions):
+                return await self._run_fast_path(
+                    fp_match,
+                    command_text=text,
+                    source=source,
+                    dry_run_override=dry_run,
+                    preview_only=preview_only,
+                )
 
         snapshot = await self._fetch_desktop_snapshot()
         memory_ctx = self.memory.format_context()

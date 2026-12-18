@@ -6,11 +6,12 @@
 
 **Real-time voice control and MCP desktop automation for [Omarchy Linux](https://omarchy.org) (Hyprland / Wayland)** — inspired by OpenAI Skydive & Freefall, built from the ground up for Linux, privacy-first Push-to-Talk, and any AI provider.
 
+[![CI](https://github.com/webmatze/omadive/actions/workflows/ci.yml/badge.svg)](https://github.com/webmatze/omadive/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Omarchy / Hyprland](https://img.shields.io/badge/Omarchy-Hyprland%200.55%2B-89b4fa)](https://omarchy.org)
 [![MCP Compatible](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-a6e3a1)](https://modelcontextprotocol.io)
-[![Status: Phase 1 Live](https://img.shields.io/badge/Status-Phase%201%20Live-brightgreen)](#-roadmap)
+[![Status: Phase 2B Live](https://img.shields.io/badge/Status-Phase%202B%20Live-brightgreen)](#-roadmap)
 
 [Why Omadive](#-why-omadive) · [What You Can Say](#-just-say-it) · [60-Second Quick Start](#-60-second-quick-start) · [MCP Server](#-built-in-mcp-server) · [Architecture](#-architecture) · [Roadmap](#-roadmap)
 
@@ -233,7 +234,33 @@ backend = "pw-record"   # "pw-record" (PipeWire native) | "parec" (pipewire-puls
 [safety]
 mode = "standard"       # "standard" | "dry-run" | "permissive"
 allow_close_window = true
+confirm_destructive = true
+confirm_pointer = false
 notify_on_action = false
+
+[fast_path]
+enabled = true          # <30ms local pre-router (0 LLM tokens for common commands)
+
+# Optional custom instant voice macros
+[[fast_path.macros]]
+phrases = ["focus mode", "deep focus"]
+reply = "Focus mode enabled on workspace 5."
+actions = [
+  { tool = "switch_workspace", arguments = { target = "5" } },
+  { tool = "toggle_dnd", arguments = {} },
+]
+```
+
+### One-Command Setup & Packaging
+
+```bash
+# Guided setup: installs & enables Omarchy bar plugin, starter .env, optional whisper model & systemd unit
+omadive setup --download-whisper turbo --install-service
+
+# Or install the Omarchy bar widget directly from GitHub:
+omarchy plugin add https://github.com/webmatze/omadive.git --enable
+
+# Arch / AUR package recipe available in packaging/PKGBUILD
 ```
 
 ### Useful CLI Commands
@@ -327,11 +354,14 @@ systemctl --user enable --now omadive.service
 - [x] **Instant Physical Takeover Guard:** Automatically releases held buttons and aborts automated drags if you move your physical mouse
 - [x] **Click-Through Quickshell Target Overlay (`wlr-layer-shell`):** Live reticle & bounding-box highlights, `--show` visual preview mode, and optional `safety.confirm_pointer` click confirmation
 
-### Phase 3 — Real-Time Streaming & Pluggable Vision Motors *(🗺️ Planned)*
-- [ ] **Real-Time Bidirectional Voice:** Gemini Live API & OpenAI Realtime API with instant barge-in interruption + optional `omarchy voice say` TTS
-- [ ] **Pluggable Live Vision-Motor Workers:** WebSocket/MCP bridge to dedicated local action models (`Dexter-1 0.8B`, `Valen-Decision-1.5`)
-- [ ] **Local Fast-Path Pre-Router** (<30 ms instant execution for common commands) & Coding-Agent handoff
-- [ ] **AUR / Omarchy Plugin Registry Packaging:** One-command install via `omarchy plugin add`
+### Phase 3 — Real-Time Streaming, Speed & Ecosystem *(🚧 In Progress)*
+- [x] **Local Fast-Path Pre-Router & Custom Macros:** <30 ms zero-LLM execution for common EN/DE commands & user-defined `config.toml` macros ([#5](https://github.com/webmatze/omadive/issues/5))
+- [x] **One-Command Setup, AUR `PKGBUILD` & `omarchy plugin add` Support** ([#10](https://github.com/webmatze/omadive/issues/10))
+- [x] **GitHub Actions CI & Offline Evaluation Suite** ([#13](https://github.com/webmatze/omadive/issues/13))
+- [ ] **Real-Time Bidirectional Voice:** Gemini Live API & OpenAI Realtime API with instant barge-in ([#4](https://github.com/webmatze/omadive/issues/4))
+- [ ] **Quickshell Quick-Settings Popup & Optional `omarchy voice say` TTS** ([#11](https://github.com/webmatze/omadive/issues/11))
+- [ ] **Streaming Local ASR (`sherpa-onnx` / `SenseVoice-Small`) & Neural VAD / Wake Word** ([#7](https://github.com/webmatze/omadive/issues/7), [#8](https://github.com/webmatze/omadive/issues/8))
+- [ ] **Coding-Agent Handoff Tool & Pluggable Live Vision-Motor Workers (`Dexter-1 0.8B`)** ([#6](https://github.com/webmatze/omadive/issues/6), [#9](https://github.com/webmatze/omadive/issues/9))
 
 ---
 
