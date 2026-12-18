@@ -138,6 +138,28 @@ class MemoryConfig(BaseModel):
     max_turns: int = 6
 
 
+class FastPathAction(BaseModel):
+    """Single deterministic tool invocation inside a user-defined voice macro."""
+
+    tool: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class FastPathMacro(BaseModel):
+    """User-defined instant voice macro executed locally with zero LLM tokens."""
+
+    phrases: list[str]
+    actions: list[FastPathAction]
+    reply: str = ""
+
+
+class FastPathConfig(BaseModel):
+    """Deterministic <30ms pre-router for unambiguous everyday commands and custom macros."""
+
+    enabled: bool = True
+    macros: list[FastPathMacro] = Field(default_factory=list)
+
+
 class OmadiveConfig(BaseModel):
     """Top-level Omadive runtime configuration."""
 
@@ -147,6 +169,7 @@ class OmadiveConfig(BaseModel):
     audio: AudioConfig = Field(default_factory=AudioConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    fast_path: FastPathConfig = Field(default_factory=FastPathConfig)
 
     def resolve_api_key(self, *, provider_override: str | None = None) -> str | None:
         """Resolve the API key for the active provider from environment variables."""
@@ -258,6 +281,8 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.safety.audit_log = _parse_bool_env(env_audit)
     if env_mem := os.environ.get("OMADIVE_MEMORY_TURNS"):
         cfg.memory.max_turns = max(0, int(env_mem.strip()))
+    if env_fp := os.environ.get("OMADIVE_FAST_PATH"):
+        cfg.fast_path.enabled = _parse_bool_env(env_fp)
     if env_sock := os.environ.get("OMADIVE_SOCKET"):
         cfg.socket_path = Path(env_sock.strip())
     if env_mode := os.environ.get("OMADIVE_MODE"):

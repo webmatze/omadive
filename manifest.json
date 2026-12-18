@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "webmatze.omadive",
+  "name": "Omadive Voice Control",
+  "version": "0.2.0",
+  "author": "webmatze",
+  "description": "Real-time AI voice & computer-use control for Omarchy (Hyprland/Wayland)",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "plugin/omadive/BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Omadive",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "omadiveCommand": "omadive"
+    },
+    "schema": [
+      {
+        "key": "omadiveCommand",
+        "type": "string",
+        "label": "Omadive CLI command"
+      }
+    ]
+  }
+}
