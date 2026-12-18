@@ -153,8 +153,9 @@ async def _read_gaps_out_option() -> int | str | None:
             return None
         parsed = json.loads(stdout)
         if isinstance(parsed, dict):
-            if "custom" in parsed and parsed["custom"] is not None:
-                return str(parsed["custom"])
+            for key in ("css", "custom"):
+                if key in parsed and parsed[key] is not None:
+                    return str(parsed[key])
             if "int" in parsed and parsed["int"] is not None:
                 return int(parsed["int"])
     except Exception:

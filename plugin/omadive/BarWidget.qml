@@ -33,6 +33,7 @@ Ui.BarWidget {
 
     // Quick-settings popup state
     property bool popupOpen: false
+    property string popupError: ""
     property var recentHistory: []
     property string historyBuffer: ""
 
@@ -49,13 +50,13 @@ Ui.BarWidget {
     readonly property bool overlayMatchesScreen: !overlayMonitor || !root.screen || !root.screen.name || root.screen.name === overlayMonitor
     readonly property bool isConfirming: daemonState === "confirming"
 
-    // Theme-aware palette with Catppuccin Mocha fallbacks
-    readonly property color surfaceBg: (Commons.Theme && Commons.Theme.surface) ? Commons.Theme.surface : "#f01e1e2e"
-    readonly property color surfaceAlt: (Commons.Theme && Commons.Theme.surfaceVariant) ? Commons.Theme.surfaceVariant : "#313244"
-    readonly property color borderCol: (Commons.Theme && Commons.Theme.border) ? Commons.Theme.border : "#45475a"
-    readonly property color textPrimary: (Commons.Theme && Commons.Theme.text) ? Commons.Theme.text : "#cdd6f4"
-    readonly property color textMuted: (Commons.Theme && Commons.Theme.subtext) ? Commons.Theme.subtext : "#a6adc8"
-    readonly property color accentCol: (Commons.Theme && Commons.Theme.accent) ? Commons.Theme.accent : "#89b4fa"
+    // Omarchy shell theme-aware palette (adapts to dark & light themes via Commons.Color)
+    readonly property color surfaceBg: (Commons.Color && Commons.Color.popups && Commons.Color.popups.background) ? Commons.Color.popups.background : "#f01e1e2e"
+    readonly property color borderCol: (Commons.Color && Commons.Color.popups && Commons.Color.popups.border) ? Commons.Color.popups.border : "#45475a"
+    readonly property color textPrimary: (Commons.Color && Commons.Color.popups && Commons.Color.popups.text) ? Commons.Color.popups.text : "#cdd6f4"
+    readonly property color surfaceAlt: Qt.rgba(textPrimary.r, textPrimary.g, textPrimary.b, 0.08)
+    readonly property color textMuted: Qt.rgba(textPrimary.r, textPrimary.g, textPrimary.b, 0.68)
+    readonly property color accentCol: (Commons.Color && Commons.Color.accent) ? Commons.Color.accent : "#89b4fa"
 
     readonly property var providerOptions: [
         { id: "gemini", label: "Gemini" },
@@ -111,6 +112,7 @@ Ui.BarWidget {
 
     function runCliAction(args) {
         if (actionProcess.running) return;
+        root.popupError = "";
         actionProcess.command = [root.cliCommand].concat(args);
         actionProcess.running = true;
     }
@@ -126,6 +128,11 @@ Ui.BarWidget {
         if (!rawLine || rawLine.trim().length === 0) return;
         try {
             var data = JSON.parse(rawLine);
+            if (data.ok === false && data.error) {
+                root.popupError = String(data.error);
+            } else if (data.ok === true) {
+                root.popupError = "";
+            }
             var payload = data.status ? data.status : data;
             var prevReply = root.lastReply;
             var prevAction = root.lastAction;
@@ -224,6 +231,17 @@ Ui.BarWidget {
     }
 
     Process {
+        id: abortProcess
+        running: false
+        command: [root.cliCommand, "abort"]
+        stdout: SplitParser {
+            onRead: function(line) {
+                root.applyStatusJson(line);
+            }
+        }
+    }
+
+    Process {
         id: confirmProcess
         running: false
         command: root.pendingConfirmationId ? [root.cliCommand, "confirm", root.pendingConfirmationId] : [root.cliCommand, "confirm"]
@@ -253,6 +271,13 @@ Ui.BarWidget {
                 root.applyStatusJson(line);
             }
         }
+        stderr: SplitParser {
+            onRead: function(line) {
+                if (line && line.trim().length > 0) {
+                    root.popupError = line.trim();
+                }
+            }
+        }
     }
 
     Process {
@@ -272,6 +297,28 @@ Ui.BarWidget {
             } catch (err) {
                 // Keep previous history on parse error
             }
+        }
+    }
+
+    // Click-outside dismiss backdrop for the Quick-Settings Popup
+    PanelWindow {
+        id: popupBackdrop
+        screen: root.screen
+        visible: root.popupOpen
+        color: "transparent"
+        exclusionMode: ExclusionMode.Ignore
+        WlrLayershell.layer: WlrLayer.Top
+        WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+        anchors {
+            top: true
+            bottom: true
+            left: true
+            right: true
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            onClicked: root.popupOpen = false
         }
     }
 
@@ -382,7 +429,9 @@ Ui.BarWidget {
                         MouseArea {
                             anchors.fill: parent
                             cursorShape: Qt.PointingHandCursor
-                            onClicked: root.runCliAction(["abort"])
+                            onClicked: {
+                                if (!abortProcess.running) abortProcess.running = true;
+                            }
                         }
                     }
 
@@ -405,6 +454,28 @@ Ui.BarWidget {
                             cursorShape: Qt.PointingHandCursor
                             onClicked: root.popupOpen = false
                         }
+                    }
+                }
+
+                // Inline Error Banner (shows failed provider hot-swap or daemon error)
+                Rectangle {
+                    readonly property string activeErr: root.popupError.length > 0 ? root.popupError : root.lastError
+                    visible: activeErr.length > 0
+                    Layout.fillWidth: true
+                    implicitHeight: errText.implicitHeight + 12
+                    radius: 6
+                    color: Qt.rgba(0.95, 0.55, 0.66, 0.16)
+                    border.color: "#f38ba8"
+                    border.width: 1
+
+                    Text {
+                        id: errText
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        text: parent.activeErr
+                        color: "#f38ba8"
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
                     }
                 }
 

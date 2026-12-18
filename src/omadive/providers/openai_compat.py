@@ -14,11 +14,11 @@ from omadive.providers.http import post_json
 from omadive.tools.registry import ToolSpec
 
 JsonPostFn = Callable[..., Awaitable[dict[str, Any]]]
-_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:openai/)?o[134](?:$|[-.])", re.IGNORECASE)
+_OPENAI_REASONING_MODEL_RE = re.compile(r"^(?:openai/)?(?:o[134]|gpt-5)(?:$|[-.])", re.IGNORECASE)
 
 
 def _is_openai_reasoning_model(model: str) -> bool:
-    """Return True for OpenAI reasoning models (o1/o3/o4 families) that reject `temperature`."""
+    """Return True for OpenAI reasoning models (o1/o3/o4/gpt-5 families) that reject non-default `temperature`."""
     return bool(_OPENAI_REASONING_MODEL_RE.match(model.strip()))
 
 

@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import shlex
+import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from omadive.agent import DesktopAgent
+from omadive.audio.capture import AudioEvent
 from omadive.audit import AuditLogger, read_audit_history
-from omadive.config import FastPathConfig, OmadiveConfig, SafetyConfig
+from omadive.config import AudioConfig, FastPathConfig, OmadiveConfig, SafetyConfig
 from omadive.daemon import OmadiveDaemon, send_daemon_command
 from omadive.providers.base import LLMProvider, Message, ProviderTurn
 from omadive.providers.openai_compat import OpenAICompatibleProvider, _is_openai_reasoning_model
@@ -66,7 +70,7 @@ def test_xdg_desktop_app_index_resolves_friendly_names_and_blocks_unsafe_exec(
         encoding="utf-8",
     )
 
-    # Blocked shell executable and shell injection must NEVER be indexed
+    # Blocked shell executable, wrapper-invoked shell, and shell injection must NEVER be indexed
     (sys_apps / "evil-shell.desktop").write_text(
         "[Desktop Entry]\n"
         "Type=Application\n"
@@ -74,11 +78,53 @@ def test_xdg_desktop_app_index_resolves_friendly_names_and_blocks_unsafe_exec(
         "Exec=bash -c 'rm -rf /'\n",
         encoding="utf-8",
     )
+    (sys_apps / "evil-wrapper.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Evil Wrapper\n"
+        "Exec=nice bash\n",
+        encoding="utf-8",
+    )
     (sys_apps / "evil-meta.desktop").write_text(
         "[Desktop Entry]\n"
         "Type=Application\n"
         "Name=Evil Meta\n"
         "Exec=firefox; id\n",
+        encoding="utf-8",
+    )
+
+    # Standard Flatpak app with 5+ args must NOT truncate the app ID
+    fake_flatpak = tmp_path / "bin" / "flatpak"
+    fake_flatpak.parent.mkdir(parents=True)
+    fake_flatpak.write_text("#!/bin/sh\n", encoding="utf-8")
+    (sys_apps / "com.spotify.Client.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Spotify Flatpak\n"
+        f"Exec={fake_flatpak} run --branch=stable --arch=x86_64 --command=spotify com.spotify.Client @@u %U @@\n",
+        encoding="utf-8",
+    )
+
+    # Executable path and flag values containing spaces must stay properly shell-quoted
+    spaced_dir = tmp_path / "My App"
+    spaced_dir.mkdir(parents=True)
+    spaced_bin = spaced_dir / "app"
+    spaced_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    (sys_apps / "spaced.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Spaced App\n"
+        f'Exec="{spaced_bin}" --class "My Window" --app=https://x.com/?a=b %U\n',
+        encoding="utf-8",
+    )
+
+    # Exact Name takes precedence over another app's GenericName
+    (sys_apps / "aaa-generic.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Alpha Browser\nGenericName=Zeta App\nExec=alpha\n",
+        encoding="utf-8",
+    )
+    (sys_apps / "zzz-exact.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=Zeta App\nExec=zeta\n",
         encoding="utf-8",
     )
 
@@ -101,8 +147,29 @@ def test_xdg_desktop_app_index_resolves_friendly_names_and_blocks_unsafe_exec(
     assert lookup_desktop_app("My Editor", blocked_executables=blocked, search_dirs=dirs) == "zed"
     assert lookup_desktop_app("Secret Tool", blocked_executables=blocked, search_dirs=dirs) is None
     assert lookup_desktop_app("Evil Shell", blocked_executables=blocked, search_dirs=dirs) is None
+    assert lookup_desktop_app("Evil Wrapper", blocked_executables=blocked, search_dirs=dirs) is None
     assert lookup_desktop_app("Evil Meta", blocked_executables=blocked, search_dirs=dirs) is None
     assert parse_desktop_file(sys_apps / "evil-shell.desktop", blocked_executables=blocked) is None
+
+    # Flatpak keeps all 5 args including app ID (never truncated)
+    fp_cmd = lookup_desktop_app("Spotify Flatpak", blocked_executables=blocked, search_dirs=dirs)
+    assert fp_cmd is not None
+    assert shlex.split(fp_cmd) == [
+        str(fake_flatpak),
+        "run",
+        "--branch=stable",
+        "--arch=x86_64",
+        "--command=spotify",
+        "com.spotify.Client",
+    ]
+
+    # Paths & args with spaces and query URLs stay intact and shell-quoted via shlex.join
+    sp_cmd = lookup_desktop_app("Spaced App", blocked_executables=blocked, search_dirs=dirs)
+    assert sp_cmd is not None
+    assert shlex.split(sp_cmd) == [str(spaced_bin), "--class", "My Window", "--app=https://x.com/?a=b"]
+
+    # Exact Name wins over alphabetically earlier GenericName
+    assert lookup_desktop_app("Zeta App", blocked_executables=blocked, search_dirs=dirs) == "zeta"
 
     # End-to-end via hyprland._resolve_app_command with XDG env vars
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user"))
@@ -129,6 +196,9 @@ def test_xdg_desktop_app_index_resolves_friendly_names_and_blocks_unsafe_exec(
         ("o3", True),
         ("o3-mini", True),
         ("o4-mini", True),
+        ("gpt-5", True),
+        ("gpt-5-mini", True),
+        ("openai/gpt-5", True),
         ("openai/o3-mini", True),
         ("openai/o4-mini-high", True),
         ("gpt-4.1-mini", False),
@@ -176,7 +246,7 @@ async def test_openai_compatible_omits_temperature_for_reasoning_models() -> Non
 
 def test_audit_logger_rotates_files_with_private_permissions(tmp_path: Path) -> None:
     log_path = tmp_path / "state" / "history.jsonl"
-    logger = AuditLogger(log_path, enabled=True, max_bytes=350, backup_count=2)
+    logger = AuditLogger(log_path, enabled=True, max_bytes=800, backup_count=2)
 
     for idx in range(8):
         logger.record(
@@ -199,7 +269,10 @@ def test_audit_logger_rotates_files_with_private_permissions(tmp_path: Path) -> 
     assert not b3.exists()  # Strictly bounded by backup_count=2
     for f in (log_path, b1, b2):
         assert (f.stat().st_mode & 0o777) == 0o600
-    assert len(read_audit_history(log_path, limit=10)) >= 1
+    # Reading past the live file spans rotated backups (.1, .2) seamlessly in chronological order
+    recent = read_audit_history(log_path, limit=5)
+    assert len(recent) == 5
+    assert [e["command"] for e in recent] == [f"switch to workspace {i}" for i in range(3, 8)]
 
 
 # ---------------------------------------------------------------------------
@@ -208,18 +281,27 @@ def test_audit_logger_rotates_files_with_private_permissions(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 async def test_toggle_window_gaps_reads_resulting_hyprctl_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    responses = [
+        '{"option": "general:gaps_out", "css": "0 0 0 0", "set": true}',
+        '{"option": "general:gaps_out", "css": "10 10 10 10", "set": true}',
+    ]
+
     async def fake_subproc(cmd: list[str], **kwargs: Any) -> tuple[int, str, str]:
         if cmd[:4] == ["omarchy", "hyprland", "window", "gaps"]:
             return (0, "toggled", "")
         if cmd[:3] == ["hyprctl", "-j", "getoption"]:
-            return (0, '{"option":"general:gaps_out","custom":"0 0 0 0"}', "")
+            return (0, responses.pop(0), "")
         return (1, "", "unknown")
 
     monkeypatch.setattr(omarchy_mod, "run_subprocess", fake_subproc)
-    res = await omarchy_mod.toggle_window_gaps()
-    assert res["toggled"] is True
-    assert res["gaps_out"] == "0 0 0 0"
-    assert res["gaps_enabled"] is False
+    res_off = await omarchy_mod.toggle_window_gaps()
+    assert res_off["toggled"] is True
+    assert res_off["gaps_out"] == "0 0 0 0"
+    assert res_off["gaps_enabled"] is False
+
+    res_on = await omarchy_mod.toggle_window_gaps()
+    assert res_on["gaps_out"] == "10 10 10 10"
+    assert res_on["gaps_enabled"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -264,6 +346,12 @@ async def test_daemon_tts_speaks_replies_toggles_via_ipc_and_cancels_on_abort(tm
         assert spoken == []
         assert res1["status"]["speak_replies"] is False
 
+        # Invalid IPC types for `set_tts` are rejected cleanly
+        bad_bool = await send_daemon_command(sock, {"cmd": "set_tts", "enabled": "false"})
+        assert bad_bool["ok"] is False
+        bad_voice = await send_daemon_command(sock, {"cmd": "set_tts", "voice": 123})
+        assert bad_voice["ok"] is False
+
         # Enable via IPC `set_tts`
         res_on = await send_daemon_command(sock, {"cmd": "set_tts", "enabled": True, "voice": "man"})
         assert res_on["ok"]
@@ -274,36 +362,119 @@ async def test_daemon_tts_speaks_replies_toggles_via_ipc_and_cancels_on_abort(tm
         assert res2["ok"]
         assert spoken == [("Window maximized.", "man")]
 
-        # Dry-run replies are NOT spoken
+        # LLM-path replies under --dry-run or --show MUST NOT be spoken even without `[dry-run]` prefix
         spoken.clear()
-        daemon._speak_reply("[dry-run] Would execute switch_workspace.")
+        res_dry = await send_daemon_command(sock, {"cmd": "text", "text": "Maximize", "dry_run": True})
+        assert res_dry["ok"] and res_dry["reply"] == "Window maximized."
         assert spoken == []
 
-        # Verify `_cancel_tts()` terminates an active subprocess cleanly on abort
-        proc = await asyncio.create_subprocess_exec(
-            "sleep",
-            "30",
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        daemon._tts_proc = proc
-        await daemon.abort_current_action()
-        await asyncio.wait_for(proc.wait(), timeout=3.0)
-        assert proc.returncode is not None
+        res_prev = await send_daemon_command(sock, {"cmd": "text", "text": "Maximize", "preview_only": True})
+        assert res_prev["ok"] and res_prev["reply"] == "Window maximized."
+        assert spoken == []
     finally:
         await daemon.close()
+
+
+@pytest.mark.asyncio
+async def test_daemon_tts_real_subprocess_group_kill_and_vad_echo_suppression(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Real subprocess test: wrapper script spawns a child `sleep 30` (mirrors `omarchy` -> `omarchy-voice` -> python)
+    child_pid_file = tmp_path / "child.pid"
+    fake_omarchy = tmp_path / "omarchy"
+    fake_omarchy.write_text(
+        "#!/bin/sh\n"
+        "sleep 30 &\n"
+        f"echo $! > {shlex.quote(str(child_pid_file))}\n"
+        "wait\n",
+        encoding="utf-8",
+    )
+    os.chmod(fake_omarchy, 0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ.get('PATH', '')}")
+
+    cfg = OmadiveConfig(
+        socket_path=tmp_path / "omadive-pg.sock",
+        safety=SafetyConfig(osd_feedback=False, speak_replies=True, audit_log=False),
+        fast_path=FastPathConfig(enabled=False),
+    )
+    reg = ToolRegistry()
+    agent = DesktopAgent(config=cfg, registry=reg, llm_provider=_StubLLM())
+    daemon = OmadiveDaemon(cfg, registry=reg, agent=agent)
+
+    daemon._speak_reply("Speaking through wrapper")
+    for _ in range(40):
+        if child_pid_file.is_file() and child_pid_file.read_text(encoding="utf-8").strip():
+            break
+        await asyncio.sleep(0.05)
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+
+    # Abort must kill the ENTIRE process group, including the spawned child process
+    await daemon.abort_current_action()
+    child_gone = False
+    for _ in range(20):
+        try:
+            os.kill(child_pid, 0)
+            # In sandbox/containers where PID 1 doesn't reap orphans immediately, a dead child may briefly be 'Z'
+            stat_path = Path(f"/proc/{child_pid}/stat")
+            if stat_path.is_file() and " Z " in stat_path.read_text(encoding="utf-8", errors="replace"):
+                child_gone = True
+                break
+        except ProcessLookupError:
+            child_gone = True
+            break
+        await asyncio.sleep(0.05)
+    assert child_gone, f"Spawned child process {child_pid} survived TTS abort!"
+
+    # 2. Always-on VAD suppresses utterances emitted while TTS is playing or within echo tail
+    calls = 0
+
+    class _CountingLLM(LLMProvider):
+        name = "counting"
+        supports_native_audio = True
+
+        async def generate(self, *, system_prompt: str, messages: list[Message], tools: list[Any]) -> ProviderTurn:
+            nonlocal calls
+            calls += 1
+            return ProviderTurn(text="OK")
+
+    async def fake_stream(_cfg: AudioConfig):
+        yield AudioEvent(kind="speech_start")
+        yield AudioEvent(kind="utterance", wav_bytes=b"RIFF....", duration_ms=500)
+        await asyncio.sleep(0.05)
+
+    vad_cfg = OmadiveConfig(
+        socket_path=tmp_path / "omadive-vad.sock",
+        audio=AudioConfig(activation_mode="vad"),
+        safety=SafetyConfig(osd_feedback=False, speak_replies=True, audit_log=False),
+        fast_path=FastPathConfig(enabled=False),
+    )
+    vad_agent = DesktopAgent(config=vad_cfg, registry=reg, llm_provider=_CountingLLM())
+    vad_daemon = OmadiveDaemon(vad_cfg, registry=reg, agent=vad_agent, audio_stream_factory=fake_stream)
+    vad_daemon._tts_muted_until = time.monotonic() + 5.0
+    await vad_daemon.start_listening()
+    await asyncio.sleep(0.15)
+    await vad_daemon.stop_listening()
+    assert calls == 0
 
 
 # ---------------------------------------------------------------------------
 # 6. Quickshell Bar Popup Card Smoke Check (#11)
 # ---------------------------------------------------------------------------
 
-def test_bar_widget_qml_contains_quick_settings_popup_controls() -> None:
+def test_bar_widget_qml_uses_real_omarchy_colors_and_popup_controls() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     qml = (repo_root / "plugin" / "omadive" / "BarWidget.qml").read_text(encoding="utf-8")
+    assert "Commons.Theme" not in qml, "Commons.Theme does not exist in Omarchy shell; use Commons.Color"
     for required in (
+        "Commons.Color.popups.background",
+        "Commons.Color.popups.border",
+        "Commons.Color.popups.text",
+        "Commons.Color.accent",
         "PopupWindow",
+        "popupBackdrop",
+        "abortProcess",
+        "popupError",
         "Push-to-Talk",
         "Always-On VAD",
         "TTS On",

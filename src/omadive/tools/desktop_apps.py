@@ -12,7 +12,8 @@ from pathlib import Path
 
 _SHELL_META_RE = re.compile(r"[;&|`$<>()\n\r]")
 _FIELD_CODE_RE = re.compile(r"^%[a-zA-Z]$")
-_SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9._/:=@+-]+$")
+_SAFE_EXE_NAME_RE = re.compile(r"^[A-Za-z0-9._@+-]+$")
+_UNSAFE_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 # Cache TTL in seconds so newly installed apps are discovered without restarting the daemon.
 _CACHE_TTL_SECONDS = 60.0
@@ -25,6 +26,7 @@ class DesktopAppEntry:
 
     desktop_id: str
     names: tuple[str, ...]
+    generic_names: tuple[str, ...]
     command: str
     startup_wm_class: str = ""
 
@@ -64,9 +66,9 @@ def _sanitize_desktop_exec(
     blocked_executables: frozenset[str],
     terminal: bool = False,
 ) -> str | None:
-    """Extract a safe executable (plus optional static flags) from a .desktop Exec= value."""
+    """Extract a safe, shell-quoted launch command from a .desktop Exec= value."""
     raw = raw_exec.strip()
-    if not raw or _SHELL_META_RE.search(raw):
+    if not raw or _SHELL_META_RE.search(raw) or _UNSAFE_CTRL_RE.search(raw):
         return None
     try:
         tokens = shlex.split(raw)
@@ -89,31 +91,41 @@ def _sanitize_desktop_exec(
     if not exe_base or exe_base in blocked_executables:
         return None
 
-    # Strip FreeDesktop field codes (%u, %U, %f, %F, %i, %c, %k, etc.) and keep only safe static args
-    safe_args: list[str] = []
-    for tok in tokens[idx + 1 :]:
-        if _FIELD_CODE_RE.match(tok) or tok == "@@":
-            continue
-        if _SHELL_META_RE.search(tok) or not _SAFE_ARG_RE.match(tok):
-            continue
-        safe_args.append(tok)
-
-    # Prefer plain binary name when on PATH; keep absolute path only when it exists on disk
+    # Validate executable: existing absolute path OR safe plain binary name
     resolved_exe = exe
     if "/" in exe:
         if Path(exe).is_file():
             resolved_exe = exe
-        elif shutil.which(exe_base):
+        elif _SAFE_EXE_NAME_RE.match(exe_base) and shutil.which(exe_base):
             resolved_exe = exe_base
         else:
             return None
+    elif not _SAFE_EXE_NAME_RE.match(exe):
+        return None
 
-    # Keep flatpak/wrapper arguments intact; for normal GUI apps, keep safe static flags (up to 4)
-    cmd_parts = [resolved_exe, *safe_args[:4]] if safe_args else [resolved_exe]
+    # Strip only FreeDesktop field codes (%u, %U, %f, %F, %i, %c, %k, @@); never silently drop other args
+    # (dropping a middle argument corrupts paired flags like `--class "My App"` or Flatpak app IDs).
+    safe_args: list[str] = []
+    for tok in tokens[idx + 1 :]:
+        if _FIELD_CODE_RE.match(tok) or tok in {"@@", "@@u", "@@U"}:
+            continue
+        if _SHELL_META_RE.search(tok) or _UNSAFE_CTRL_RE.search(tok):
+            return None
+        # Block shell/system binaries invoked via wrappers (e.g. `nice bash`, `flatpak --command=bash`)
+        if not tok.startswith("-"):
+            if Path(tok).name.lower() in blocked_executables:
+                return None
+        elif tok.startswith("--command="):
+            cmd_val = tok.split("=", 1)[1]
+            if Path(cmd_val).name.lower() in blocked_executables:
+                return None
+        safe_args.append(tok)
+
+    cmd_parts = [resolved_exe, *safe_args]
     if terminal:
         term_bin = shutil.which("xdg-terminal-exec") or "xdg-terminal-exec"
         cmd_parts = [Path(term_bin).name, *cmd_parts]
-    return " ".join(cmd_parts)
+    return shlex.join(cmd_parts)
 
 
 def parse_desktop_file(
@@ -136,6 +148,7 @@ def parse_desktop_file(
     try_exec = ""
     startup_wm_class = ""
     names: list[str] = []
+    generic_names: list[str] = []
 
     for raw_line in text.splitlines():
         line = raw_line.strip()
@@ -168,8 +181,10 @@ def parse_desktop_file(
             try_exec = val
         elif key == "StartupWMClass":
             startup_wm_class = val
-        elif key == "Name" or key.startswith("Name[") or key == "GenericName" or key.startswith("GenericName["):
+        elif key == "Name" or key.startswith("Name["):
             names.append(val)
+        elif key == "GenericName" or key.startswith("GenericName["):
+            generic_names.append(val)
 
     if entry_type != "Application" or no_display or hidden or not exec_val:
         return None
@@ -187,6 +202,7 @@ def parse_desktop_file(
     return DesktopAppEntry(
         desktop_id=path.stem,
         names=tuple(dict.fromkeys(names)),
+        generic_names=tuple(dict.fromkeys(generic_names)),
         command=command,
         startup_wm_class=startup_wm_class,
     )
@@ -211,6 +227,7 @@ def build_desktop_app_index(
     seen_ids: set[str] = set()
     primary_map: dict[str, str] = {}
     secondary_map: dict[str, str] = {}
+    tertiary_map: dict[str, str] = {}
 
     for app_dir in dirs:
         if not app_dir.is_dir():
@@ -226,7 +243,7 @@ def build_desktop_app_index(
             entry = parse_desktop_file(desktop_file, blocked_executables=blocked_executables)
             if entry is None:
                 continue
-            # Desktop ID and exact Name values take priority over GenericName / WMClass
+            # Priority: desktop_id / primary Name > localized Name / WMClass > GenericName
             primary_map.setdefault(entry.desktop_id.lower(), entry.command)
             for idx, name in enumerate(entry.names):
                 key = re.sub(r"\s+", " ", name.strip().lower())
@@ -238,8 +255,12 @@ def build_desktop_app_index(
                     secondary_map.setdefault(key, entry.command)
             if entry.startup_wm_class:
                 secondary_map.setdefault(entry.startup_wm_class.strip().lower(), entry.command)
+            for gname in entry.generic_names:
+                gkey = re.sub(r"\s+", " ", gname.strip().lower())
+                if gkey:
+                    tertiary_map.setdefault(gkey, entry.command)
 
-    merged = {**secondary_map, **primary_map}
+    merged = {**tertiary_map, **secondary_map, **primary_map}
     if search_dirs is None:
         _cached_index = (now, dirs, merged)
     return merged

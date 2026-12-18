@@ -115,24 +115,42 @@ class AuditLogger:
         return entry
 
 
-def read_audit_history(path: Path, *, limit: int = 20) -> list[dict[str, Any]]:
-    """Read up to the last `limit` structured entries from the audit log."""
-    path = path.expanduser()
-    if not path.is_file() or limit <= 0:
+def _read_jsonl_entries(file_path: Path) -> list[dict[str, Any]]:
+    if not file_path.is_file():
         return []
-    entries: list[dict[str, Any]] = []
     try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return []
-    for line in lines[-limit:]:
+    parsed_entries: list[dict[str, Any]] = []
+    for line in lines:
         line = line.strip()
         if not line:
             continue
         try:
             parsed = json.loads(line)
             if isinstance(parsed, dict):
-                entries.append(parsed)
+                parsed_entries.append(parsed)
         except json.JSONDecodeError:
             continue
-    return entries
+    return parsed_entries
+
+
+def read_audit_history(path: Path, *, limit: int = 20) -> list[dict[str, Any]]:
+    """Read up to the last `limit` structured entries, spanning rotated backups if needed."""
+    path = path.expanduser()
+    if limit <= 0:
+        return []
+
+    collected = _read_jsonl_entries(path)
+    backup_idx = 1
+    while len(collected) < limit:
+        backup = path.with_name(f"{path.name}.{backup_idx}")
+        if not backup.is_file():
+            break
+        older = _read_jsonl_entries(backup)
+        if older:
+            collected = older + collected
+        backup_idx += 1
+
+    return collected[-limit:]
