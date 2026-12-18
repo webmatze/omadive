@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections import deque
@@ -19,6 +20,7 @@ from omadive.tools.pointer import is_preview_only_mode, resolve_target_coordinat
 from omadive.tools.registry import ToolRegistry, ToolResult, ToolRisk
 
 _POINTER_PREVIEW_TOOLS = frozenset({"move_mouse", "click_at", "drag_mouse", "scroll_at", "show_target_overlay"})
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -152,6 +154,16 @@ class DesktopAgent:
             enabled=config.safety.audit_log,
         )
         self.fast_path = FastPathRouter(config.fast_path)
+        for idx, macro in enumerate(config.fast_path.macros):
+            for act in macro.actions:
+                if act.tool and self.registry.get(act.tool) is None:
+                    logger.warning(
+                        "Fast-path macro #%d (%s) references unknown tool %r; "
+                        "matching phrases will fall through to the LLM.",
+                        idx,
+                        ", ".join(macro.phrases[:3]),
+                        act.tool,
+                    )
 
     async def _emit(self, event: AgentEvent) -> None:
         if self.on_event is not None:
@@ -177,6 +189,125 @@ class DesktopAgent:
             return True, f"Destructive tool '{tool_name}' requires local confirmation."
         return False, ""
 
+    async def _gate_and_execute_tool(
+        self,
+        tool_name: str,
+        raw_args: dict[str, Any],
+        *,
+        dry_run: bool,
+        effective_preview: bool,
+        allow_destructive: bool,
+        detail_prefix: str = "Running",
+    ) -> ToolResult:
+        """Apply preview/dry-run flags, pointer coordinate pinning, confirmation gate, and execute one tool."""
+        exec_args = dict(raw_args)
+        tool_dry_run = dry_run
+        if effective_preview:
+            if tool_name in {"move_mouse", "click_at", "drag_mouse", "scroll_at"}:
+                exec_args["preview_only"] = True
+            elif tool_name != "show_target_overlay":
+                tool_dry_run = True
+
+        needs_confirm, reason = self._needs_confirmation(
+            tool_name,
+            dry_run=tool_dry_run or bool(exec_args.get("preview_only")),
+        )
+        if not needs_confirm:
+            await self._emit(AgentEvent(state="executing", detail=f"{detail_prefix} {tool_name}...", tool=tool_name))
+            return await self.registry.execute(
+                tool_name,
+                exec_args,
+                dry_run=tool_dry_run,
+                allow_destructive=allow_destructive,
+            )
+
+        if self.on_confirm is None:
+            return ToolResult(
+                ok=False,
+                tool=tool_name,
+                error=(
+                    f"Tool '{tool_name}' requires local confirmation, but no confirmation handler is active. "
+                    "Run via daemon/interactive CLI or set safety.confirm_destructive = false."
+                ),
+            )
+
+        spec = self.registry.get(tool_name)
+        # Pin pointer coordinates to absolute logical layout ONCE before confirmation
+        # so focus changes while confirming cannot redirect the approved click/drag.
+        if tool_name in {"click_at", "drag_mouse"}:
+            c_space = str(exec_args.get("coord_space", "active_window"))
+            try:
+                if tool_name == "click_at" and "x" in exec_args and "y" in exec_args:
+                    plx, ply, _, _ = await resolve_target_coordinates(exec_args["x"], exec_args["y"], c_space)
+                    exec_args["x"] = plx
+                    exec_args["y"] = ply
+                    exec_args["coord_space"] = "absolute"
+                    overlay_args: dict[str, Any] | None = {
+                        "x": plx,
+                        "y": ply,
+                        "coord_space": "absolute",
+                        "label": f"Confirm click: {exec_args.get('label', '')}".strip(": "),
+                        "duration_ms": int(max(1000, self.config.safety.confirm_timeout_seconds * 1000)),
+                    }
+                elif (
+                    tool_name == "drag_mouse"
+                    and "start_x" in exec_args
+                    and "start_y" in exec_args
+                    and "end_x" in exec_args
+                    and "end_y" in exec_args
+                ):
+                    slx, sly, _, _ = await resolve_target_coordinates(
+                        exec_args["start_x"], exec_args["start_y"], c_space
+                    )
+                    elx, ely, _, _ = await resolve_target_coordinates(
+                        exec_args["end_x"], exec_args["end_y"], c_space
+                    )
+                    exec_args["start_x"] = slx
+                    exec_args["start_y"] = sly
+                    exec_args["end_x"] = elx
+                    exec_args["end_y"] = ely
+                    exec_args["coord_space"] = "absolute"
+                    overlay_args = {
+                        "x": min(slx, elx),
+                        "y": min(sly, ely),
+                        "width": max(24, abs(elx - slx)),
+                        "height": max(24, abs(ely - sly)),
+                        "coord_space": "absolute",
+                        "label": f"Confirm drag: {exec_args.get('label', '')}".strip(": "),
+                        "duration_ms": int(max(1000, self.config.safety.confirm_timeout_seconds * 1000)),
+                    }
+                else:
+                    overlay_args = None
+                if overlay_args and self.registry.get("show_target_overlay"):
+                    await self.registry.execute("show_target_overlay", overlay_args)
+            except Exception:
+                pass
+
+        req = ConfirmationRequest(
+            id=uuid.uuid4().hex[:8],
+            tool=tool_name,
+            arguments=dict(exec_args),
+            risk=spec.risk.value if spec else "action",
+            reason=reason,
+            timeout_seconds=self.config.safety.confirm_timeout_seconds,
+        )
+        await self._emit(AgentEvent(state="confirming", detail=f"Confirm {tool_name}?", tool=tool_name))
+        approved = await self.on_confirm(req)
+        if not approved:
+            return ToolResult(
+                ok=False,
+                tool=tool_name,
+                error=f"Action '{tool_name}' was rejected or timed out at local confirmation gate.",
+            )
+
+        await self._emit(AgentEvent(state="executing", detail=f"{detail_prefix} {tool_name}...", tool=tool_name))
+        return await self.registry.execute(
+            tool_name,
+            exec_args,
+            dry_run=tool_dry_run,
+            allow_destructive=allow_destructive,
+        )
+
     async def _run_fast_path(
         self,
         match: FastPathMatch,
@@ -191,70 +322,34 @@ class DesktopAgent:
         dry_run = (self.config.safety.mode == "dry-run") or bool(dry_run_override)
         effective_preview = bool(preview_only) or is_preview_only_mode()
         allow_destructive = self.config.safety.allow_close_window or self.config.safety.mode == "permissive"
+        max_steps = max(1, self.config.safety.max_steps)
         executed_actions: list[dict[str, Any]] = []
+        total_steps = 0
         all_ok = True
         first_err: str | None = None
 
         try:
             for tool_name, raw_args in match.actions:
-                exec_args = dict(raw_args)
-                tool_dry_run = dry_run
-                if effective_preview:
-                    if tool_name in {"move_mouse", "click_at", "drag_mouse", "scroll_at"}:
-                        exec_args["preview_only"] = True
-                    elif tool_name != "show_target_overlay":
-                        tool_dry_run = True
+                if total_steps >= max_steps:
+                    all_ok = False
+                    first_err = f"Safety circuit breaker: exceeded max_steps ({max_steps})."
+                    await self._emit(AgentEvent(state="error", detail=first_err, ok=False))
+                    break
 
-                needs_confirm, reason = self._needs_confirmation(
+                result = await self._gate_and_execute_tool(
                     tool_name,
-                    dry_run=tool_dry_run or bool(exec_args.get("preview_only")),
+                    raw_args,
+                    dry_run=dry_run,
+                    effective_preview=effective_preview,
+                    allow_destructive=allow_destructive,
+                    detail_prefix="Fast-path",
                 )
-                if needs_confirm:
-                    if self.on_confirm is None:
-                        result = ToolResult(
-                            ok=False,
-                            tool=tool_name,
-                            error=f"Tool '{tool_name}' requires local confirmation, but no confirmation handler is active.",
-                        )
-                    else:
-                        spec = self.registry.get(tool_name)
-                        req = ConfirmationRequest(
-                            id=uuid.uuid4().hex[:8],
-                            tool=tool_name,
-                            arguments=dict(exec_args),
-                            risk=spec.risk.value if spec else "action",
-                            reason=reason,
-                            timeout_seconds=self.config.safety.confirm_timeout_seconds,
-                        )
-                        await self._emit(AgentEvent(state="confirming", detail=f"Confirm {tool_name}?", tool=tool_name))
-                        approved = await self.on_confirm(req)
-                        if approved:
-                            await self._emit(AgentEvent(state="executing", detail=f"Fast-path {tool_name}...", tool=tool_name))
-                            result = await self.registry.execute(
-                                tool_name,
-                                exec_args,
-                                dry_run=tool_dry_run,
-                                allow_destructive=allow_destructive,
-                            )
-                        else:
-                            result = ToolResult(
-                                ok=False,
-                                tool=tool_name,
-                                error=f"Action '{tool_name}' was rejected or timed out at local confirmation gate.",
-                            )
-                else:
-                    await self._emit(AgentEvent(state="executing", detail=f"Fast-path {tool_name}...", tool=tool_name))
-                    result = await self.registry.execute(
-                        tool_name,
-                        exec_args,
-                        dry_run=tool_dry_run,
-                        allow_destructive=allow_destructive,
-                    )
-
+                total_steps += 1
                 executed_actions.append(result.to_dict())
                 if not result.ok:
                     all_ok = False
                     first_err = first_err or result.error
+                    break
         except asyncio.CancelledError:
             duration_ms = int((time.monotonic() - started) * 1000)
             self.audit.record(
@@ -270,15 +365,36 @@ class DesktopAgent:
             raise
 
         duration_ms = int((time.monotonic() - started) * 1000)
-        reply = match.reply if all_ok else f"Failed: {first_err}"
-        self.memory.add(
-            MemoryTurn(
-                command=command_text,
-                actions=[str(a.get("tool", "")) for a in executed_actions if a.get("tool")],
-                reply=reply,
-                ok=all_ok,
-            )
+        any_dry_run = any(bool(a.get("dry_run")) for a in executed_actions)
+        any_preview = any(
+            isinstance(a.get("result"), dict) and bool(a["result"].get("preview"))
+            for a in executed_actions
         )
+        tool_names = [str(a.get("tool", "")) for a in executed_actions if a.get("tool")]
+
+        if not all_ok:
+            reply = f"Failed: {first_err}"
+        elif any_dry_run:
+            reply = f"[dry-run] Would execute {', '.join(tool_names)}."
+        elif any_preview:
+            reply = f"[preview] Highlighted target for {', '.join(tool_names)} without executing."
+        else:
+            reply = match.reply
+            if self.config.safety.notify_on_action and executed_actions:
+                await self.registry.execute(
+                    "send_notification",
+                    {"title": "Omadive", "body": reply or f"Executed {len(executed_actions)} action(s)"},
+                )
+
+        if not any_dry_run and not any_preview:
+            self.memory.add(
+                MemoryTurn(
+                    command=command_text,
+                    actions=tool_names,
+                    reply=reply,
+                    ok=all_ok,
+                )
+            )
         self.audit.record(
             source=source,
             provider="fast-path",
@@ -340,7 +456,14 @@ class DesktopAgent:
         )
 
     async def run_audio(self, wav_bytes: bytes, *, mime_type: str = "audio/wav") -> AgentRunResult:
-        """Execute a spoken desktop command from WAV audio bytes."""
+        """Execute a spoken desktop command from WAV audio bytes.
+
+        When an STT provider is configured (e.g. local ``whisper-cli`` or ``openai-whisper``,
+        including all non-Gemini LLMs), the transcript flows through :meth:`run_text` and hits
+        the local `<30ms` fast-path router first. When using Gemini native-audio mode
+        (``provider = "gemini"`` with ``stt_provider = "auto"``), raw audio is sent directly to
+        Gemini without local transcription and bypasses the text fast-path.
+        """
         if not wav_bytes:
             return AgentRunResult(ok=True, reply="", noop=True)
 
@@ -507,125 +630,14 @@ class DesktopAgent:
                             error=f"Refused to execute '{tc.name}' due to malformed arguments: {tc.parse_error}",
                         )
                     else:
-                        exec_args = dict(tc.arguments)
-                        tool_dry_run = dry_run
-                        if effective_preview:
-                            if tc.name in {"move_mouse", "click_at", "drag_mouse", "scroll_at"}:
-                                exec_args["preview_only"] = True
-                            elif tc.name != "show_target_overlay":
-                                tool_dry_run = True
-
-                        needs_confirm, reason = self._needs_confirmation(
+                        result = await self._gate_and_execute_tool(
                             tc.name,
-                            dry_run=tool_dry_run or bool(exec_args.get("preview_only")),
+                            tc.arguments,
+                            dry_run=dry_run,
+                            effective_preview=effective_preview,
+                            allow_destructive=allow_destructive,
+                            detail_prefix="Running",
                         )
-                        if needs_confirm:
-                            if self.on_confirm is None:
-                                result = ToolResult(
-                                    ok=False,
-                                    tool=tc.name,
-                                    error=(
-                                        f"Tool '{tc.name}' requires local confirmation, but no confirmation handler is active. "
-                                        "Run via daemon/interactive CLI or set safety.confirm_destructive = false."
-                                    ),
-                                )
-                            else:
-                                spec = self.registry.get(tc.name)
-                                # Pin pointer coordinates to absolute logical layout ONCE before confirmation
-                                # so focus changes while confirming cannot redirect the approved click/drag.
-                                if tc.name in {"click_at", "drag_mouse"}:
-                                    c_space = str(exec_args.get("coord_space", "active_window"))
-                                    try:
-                                        if tc.name == "click_at" and "x" in exec_args and "y" in exec_args:
-                                            plx, ply, _, _ = await resolve_target_coordinates(
-                                                exec_args["x"], exec_args["y"], c_space
-                                            )
-                                            exec_args["x"] = plx
-                                            exec_args["y"] = ply
-                                            exec_args["coord_space"] = "absolute"
-                                            overlay_args = {
-                                                "x": plx,
-                                                "y": ply,
-                                                "coord_space": "absolute",
-                                                "label": f"Confirm click: {exec_args.get('label', '')}".strip(": "),
-                                                "duration_ms": int(max(1000, self.config.safety.confirm_timeout_seconds * 1000)),
-                                            }
-                                        elif (
-                                            tc.name == "drag_mouse"
-                                            and "start_x" in exec_args
-                                            and "start_y" in exec_args
-                                            and "end_x" in exec_args
-                                            and "end_y" in exec_args
-                                        ):
-                                            slx, sly, _, _ = await resolve_target_coordinates(
-                                                exec_args["start_x"], exec_args["start_y"], c_space
-                                            )
-                                            elx, ely, _, _ = await resolve_target_coordinates(
-                                                exec_args["end_x"], exec_args["end_y"], c_space
-                                            )
-                                            exec_args["start_x"] = slx
-                                            exec_args["start_y"] = sly
-                                            exec_args["end_x"] = elx
-                                            exec_args["end_y"] = ely
-                                            exec_args["coord_space"] = "absolute"
-                                            overlay_args = {
-                                                "x": min(slx, elx),
-                                                "y": min(sly, ely),
-                                                "width": max(24, abs(elx - slx)),
-                                                "height": max(24, abs(ely - sly)),
-                                                "coord_space": "absolute",
-                                                "label": f"Confirm drag: {exec_args.get('label', '')}".strip(": "),
-                                                "duration_ms": int(max(1000, self.config.safety.confirm_timeout_seconds * 1000)),
-                                            }
-                                        else:
-                                            overlay_args = None
-                                        if overlay_args and self.registry.get("show_target_overlay"):
-                                            await self.registry.execute("show_target_overlay", overlay_args)
-                                    except Exception:
-                                        pass
-
-                                req = ConfirmationRequest(
-                                    id=uuid.uuid4().hex[:8],
-                                    tool=tc.name,
-                                    arguments=dict(exec_args),
-                                    risk=spec.risk.value if spec else "action",
-                                    reason=reason,
-                                    timeout_seconds=self.config.safety.confirm_timeout_seconds,
-                                )
-                                await self._emit(
-                                    AgentEvent(
-                                        state="confirming",
-                                        detail=f"Confirm {tc.name}?",
-                                        tool=tc.name,
-                                    )
-                                )
-                                approved = await self.on_confirm(req)
-                                if approved:
-                                    await self._emit(
-                                        AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
-                                    )
-                                    result = await self.registry.execute(
-                                        tc.name,
-                                        exec_args,
-                                        dry_run=tool_dry_run,
-                                        allow_destructive=allow_destructive,
-                                    )
-                                else:
-                                    result = ToolResult(
-                                        ok=False,
-                                        tool=tc.name,
-                                        error=f"Action '{tc.name}' was rejected or timed out at local confirmation gate.",
-                                    )
-                        else:
-                            await self._emit(
-                                AgentEvent(state="executing", detail=f"Running {tc.name}...", tool=tc.name)
-                            )
-                            result = await self.registry.execute(
-                                tc.name,
-                                exec_args,
-                                dry_run=tool_dry_run,
-                                allow_destructive=allow_destructive,
-                            )
 
                     total_steps += 1
                     payload = result.to_dict()

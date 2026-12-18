@@ -11,7 +11,6 @@ from typing import Any
 from omadive.config import DEFAULT_PROVIDER_MODELS, OmadiveConfig
 from omadive.providers.anthropic import AnthropicProvider
 from omadive.providers.base import LLMProvider, STTProvider
-from omadive.providers.gemini import GeminiProvider
 from omadive.providers.openai_compat import OpenAICompatibleProvider
 from omadive.providers.stt import OpenAIWhisperSTTProvider, WhisperCliSTTProvider
 
@@ -111,6 +110,14 @@ def create_llm_provider(config: OmadiveConfig) -> LLMProvider:
     model = config.provider.model or DEFAULT_PROVIDER_MODELS.get(provider_name, "gemini-3.5-flash-lite")
 
     if provider_name == "gemini":
+        try:
+            from omadive.providers.gemini import GeminiProvider
+        except ImportError as exc:
+            raise RuntimeError(
+                "The 'gemini' provider requires the 'google-genai' package. "
+                "Install it (e.g. `pip install google-genai` or `python-google-genai`) "
+                "or switch provider (e.g. `OMADIVE_PROVIDER=ollama|openai|anthropic|omarchy`)."
+            ) from exc
         return GeminiProvider(
             api_key=config.resolve_api_key(),
             model=model,

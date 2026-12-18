@@ -34,7 +34,9 @@ jobs:
         run: uv run pytest -v
 
       - name: Validate plugin manifests & CLI smoke check
+        shell: bash
         run: |
+          set -euo pipefail
           uv run python -c "import json, pathlib; [json.loads(pathlib.Path(p).read_text()) for p in ('manifest.json', 'plugin/omadive/manifest.json')]"
           uv run omadive --version
           uv run omadive tools | wc -l

@@ -20,7 +20,6 @@ from omadive.audit import AuditLogger, read_audit_history
 from omadive.config import OmadiveConfig, load_config
 from omadive.daemon import OmadiveDaemon, send_daemon_command, watch_daemon_status
 from omadive.doctor import doctor_to_json, format_doctor_report, run_doctor
-from omadive.mcp_server import run_mcp_http, run_mcp_stdio
 from omadive.providers.factory import create_llm_provider, create_stt_provider
 from omadive.tools import create_default_registry
 from omadive.tools.pointer import set_preview_only_mode
@@ -359,6 +358,26 @@ _WHISPER_MODEL_URLS: dict[str, tuple[str, str]] = {
 }
 
 
+def _render_systemd_service(omadive_bin: str) -> str:
+    """Render a systemd user unit pointing at the resolved omadive executable."""
+    return (
+        "[Unit]\n"
+        "Description=Omadive Voice Control Daemon for Omarchy (Hyprland)\n"
+        "PartOf=graphical-session.target\n"
+        "After=graphical-session.target pipewire.service\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={omadive_bin} daemon\n"
+        "Restart=on-failure\n"
+        "RestartSec=2\n"
+        "EnvironmentFile=-%h/.config/omadive/.env\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=graphical-session.target\n"
+    )
+
+
 def _cmd_setup(
     config: OmadiveConfig,
     *,
@@ -369,6 +388,8 @@ def _cmd_setup(
 ) -> int:
     """Guided setup helper for Omarchy: plugin install, optional systemd/whisper setup, Hyprland binds, and doctor."""
     print("=== Omadive Setup for Omarchy ===\n")
+
+    omadive_bin = shutil.which("omadive") or "%h/.local/bin/omadive"
 
     # 1. Ensure ~/.config/omadive exists
     xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
@@ -387,31 +408,29 @@ def _cmd_setup(
         os.chmod(env_file, 0o600)
         print(f"Created starter env file: {env_file} (0600)")
 
-    # 2. Install & enable Omarchy bar widget plugin
+    # 2. Install & enable Omarchy bar widget plugin (preserve existing valid install, e.g. from `omarchy plugin add`)
     if not skip_plugin:
-        try:
-            _cmd_install_plugin(enable=True, copy=copy_plugin)
-        except Exception as exc:
-            print(f"Warning: could not install Omarchy plugin automatically: {exc}", file=sys.stderr)
-
-    # 3. Optional systemd user service
-    if install_service:
-        service_src = Path(__file__).resolve().parents[2] / "contrib" / "omadive.service"
-        if not service_src.is_file():
-            service_src = Path("/usr/lib/systemd/user/omadive.service")
-        if service_src.is_file():
-            systemd_dir = xdg_cfg / "systemd" / "user"
-            systemd_dir.mkdir(parents=True, exist_ok=True)
-            target_unit = systemd_dir / "omadive.service"
-            shutil.copy2(service_src, target_unit)
-            print(f"Installed systemd user service: {target_unit}")
-            if systemctl := shutil.which("systemctl"):
-                subprocess.run([systemctl, "--user", "daemon-reload"], check=False)
-                subprocess.run([systemctl, "--user", "enable", "--now", "omadive.service"], check=False)
+        existing_plugin = xdg_cfg / "omarchy" / "plugins" / "webmatze.omadive"
+        if existing_plugin.exists():
+            print(f"Omarchy plugin already installed: {existing_plugin} (keeping existing install)")
         else:
-            print("Warning: omadive.service template not found.", file=sys.stderr)
+            try:
+                _cmd_install_plugin(enable=True, copy=copy_plugin)
+            except Exception as exc:
+                print(f"Warning: could not install Omarchy plugin automatically: {exc}", file=sys.stderr)
 
-    # 4. Optional local whisper.cpp model download
+    # 3. Optional systemd user service (generated with resolved binary path so wheel/AUR/uv installs all work)
+    if install_service:
+        systemd_dir = xdg_cfg / "systemd" / "user"
+        systemd_dir.mkdir(parents=True, exist_ok=True)
+        target_unit = systemd_dir / "omadive.service"
+        target_unit.write_text(_render_systemd_service(omadive_bin), encoding="utf-8")
+        print(f"Installed systemd user service: {target_unit} (ExecStart={omadive_bin} daemon)")
+        if systemctl := shutil.which("systemctl"):
+            subprocess.run([systemctl, "--user", "daemon-reload"], check=False)
+            subprocess.run([systemctl, "--user", "enable", "--now", "omadive.service"], check=False)
+
+    # 4. Optional local whisper.cpp model download (atomic .part write to prevent corrupt models on interruption)
     if download_whisper:
         filename, url = _WHISPER_MODEL_URLS[download_whisper]
         xdg_data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
@@ -421,25 +440,34 @@ def _cmd_setup(
         if dest.is_file():
             print(f"Whisper model already present: {dest}")
         elif curl := shutil.which("curl"):
+            part = dest.with_suffix(dest.suffix + ".part")
             print(f"Downloading {filename} to {dest} ...")
-            rc = subprocess.run([curl, "-fL", url, "-o", str(dest)], check=False).returncode
-            if rc != 0:
-                print(f"Warning: failed to download {url} (exit {rc})", file=sys.stderr)
+            try:
+                rc = subprocess.run([curl, "-fL", url, "-o", str(part)], check=False).returncode
+                if rc == 0 and part.is_file() and part.stat().st_size > 0:
+                    part.replace(dest)
+                    print(f"Saved Whisper model: {dest}")
+                else:
+                    print(f"Warning: failed to download {url} (exit {rc})", file=sys.stderr)
+            finally:
+                if part.exists():
+                    part.unlink(missing_ok=True)
         else:
             print(f"curl not found; download manually from {url} to {dest}", file=sys.stderr)
 
     # 5. Print ready-to-paste Hyprland Lua Push-to-Talk bindings
-    omadive_bin = shutil.which("omadive") or "omadive"
+    bind_bin = shutil.which("omadive") or "omadive"
     print("\n--- Add Push-to-Talk binds to ~/.config/hypr/hyprland.lua ---")
-    print(f'hl.bind("F9", hl.dsp.exec_cmd("{omadive_bin} ptt-start"))')
-    print(f'hl.bind("F9", hl.dsp.exec_cmd("{omadive_bin} ptt-stop"), {{ release = true }})')
-    print(f'hl.bind("ALT + SPACE", hl.dsp.exec_cmd("{omadive_bin} ptt-start"))')
-    print(f'hl.bind("ALT + SPACE", hl.dsp.exec_cmd("{omadive_bin} ptt-stop"), {{ release = true }})')
-    print(f'hl.bind("SUPER + Escape", hl.dsp.exec_cmd("{omadive_bin} abort"))')
+    print(f'hl.bind("F9", hl.dsp.exec_cmd("{bind_bin} ptt-start"))')
+    print(f'hl.bind("F9", hl.dsp.exec_cmd("{bind_bin} ptt-stop"), {{ release = true }})')
+    print(f'hl.bind("ALT + SPACE", hl.dsp.exec_cmd("{bind_bin} ptt-start"))')
+    print(f'hl.bind("ALT + SPACE", hl.dsp.exec_cmd("{bind_bin} ptt-stop"), {{ release = true }})')
+    print(f'hl.bind("SUPER + Escape", hl.dsp.exec_cmd("{bind_bin} abort"))')
     print("-------------------------------------------------------------\n")
 
-    # 6. Run readiness doctor
-    return _cmd_doctor(config, as_json=False)
+    # 6. Print readiness doctor report (do not fail `setup` if user has not added an API key yet)
+    _cmd_doctor(config, as_json=False)
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -644,6 +672,15 @@ def main(argv: list[str] | None = None) -> int:
             config.audio.speech_threshold = args.threshold
         return asyncio.run(_cmd_listen_once(config))
     if args.command == "mcp":
+        try:
+            from omadive.mcp_server import run_mcp_http, run_mcp_stdio
+        except ImportError as exc:
+            print(
+                "Error: `omadive mcp` requires the 'mcp' package "
+                "(install `mcp` / `python-mcp` to enable the MCP server).",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from exc
         dry_run = config.safety.mode == "dry-run"
         allow_destructive = bool(args.allow_destructive) or config.safety.mode == "permissive"
         blocked_tools: set[str] = set()

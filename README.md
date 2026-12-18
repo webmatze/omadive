@@ -154,9 +154,9 @@ hl.bind("F9", hl.dsp.exec_cmd("omadive ptt-stop"), { release = true })
 hl.bind("ALT + SPACE", hl.dsp.exec_cmd("omadive ptt-start"))
 hl.bind("ALT + SPACE", hl.dsp.exec_cmd("omadive ptt-stop"), { release = true })
 
--- Optional: Toggle armed state & emergency kill-switch
+-- Optional: Toggle armed state & instant abort (keeps Omadive armed; use `omadive cancel` to also disarm)
 hl.bind("SUPER + V", hl.dsp.exec_cmd("omadive toggle --autostart"))
-hl.bind("SUPER + Escape", hl.dsp.exec_cmd("omadive cancel"))
+hl.bind("SUPER + Escape", hl.dsp.exec_cmd("omadive abort"))
 ```
 
 Reload Hyprland and start talking:
@@ -250,6 +250,8 @@ actions = [
   { tool = "toggle_dnd", arguments = {} },
 ]
 ```
+
+> **Note on voice + fast-path:** Fast-path always runs on text commands (`omadive run`) and on voice commands whenever speech-to-text transcription runs first (`whisper-cli`, `openai-whisper`, or any non-Gemini LLM). In default Gemini native-audio mode (`provider = "gemini"` + `stt_provider = "auto"`), raw audio is sent directly to Gemini without local transcription; set `stt_provider = "whisper-cli"` under `[provider]` if you want local `<30ms` fast-path routing for voice even with Gemini as the fallback planner.
 
 ### One-Command Setup & Packaging
 

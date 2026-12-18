@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "omadive"
-version = "0.1.0"
+version = "0.2.0"
 description = "Voice-controlled desktop assistant and MCP server for Omarchy (Hyprland/Wayland)"
 readme = "README.md"
 requires-python = ">=3.11"
