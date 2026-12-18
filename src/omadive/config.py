@@ -103,6 +103,8 @@ class ProviderConfig(BaseModel):
     stt_base_url: str | None = None
     stt_api_key_env: str | None = None
     stt_model: str = "whisper-1"
+    # Optional capability override (None = auto: False for omarchy text models, True for multimodal APIs)
+    supports_vision: bool | None = None
     extra_headers: dict[str, str] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -240,6 +242,8 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.provider.whisper_prompt = env_whisper_prompt.strip()
     if env_whisper_no_gpu := os.environ.get("OMADIVE_WHISPER_NO_GPU"):
         cfg.provider.whisper_no_gpu = _parse_bool_env(env_whisper_no_gpu)
+    if env_vision := os.environ.get("OMADIVE_SUPPORTS_VISION"):
+        cfg.provider.supports_vision = _parse_bool_env(env_vision)
     if env_lang := os.environ.get("OMADIVE_LANGUAGE"):
         cfg.language = env_lang.strip()
     if env_safety := os.environ.get("OMADIVE_SAFETY_MODE"):

@@ -23,7 +23,7 @@ from omadive.audio.capture import (
 from omadive.config import DEFAULT_PROVIDER_MODELS, AudioConfig, OmadiveConfig
 from omadive.providers.factory import create_llm_provider, create_stt_provider
 from omadive.tools import ToolRegistry, create_default_registry
-from omadive.tools.pointer import OverlayTarget, set_overlay_callback, set_preview_only_mode
+from omadive.tools.pointer import OverlayTarget, set_overlay_callback
 
 AudioStreamFactory = Callable[[AudioConfig], AsyncIterator[AudioEvent]]
 PTTRecorderFactory = Callable[[AudioConfig], Any]
@@ -230,6 +230,10 @@ class OmadiveDaemon:
             if self._confirm_future is future:
                 self._pending_confirmation = None
                 self._confirm_future = None
+            # Clear confirmation highlight overlay as soon as approval/rejection/timeout finishes
+            if self._overlay_target is not None:
+                self._overlay_target = None
+                self._broadcast(self.snapshot())
 
     def resolve_confirmation(
         self,
@@ -572,9 +576,7 @@ class OmadiveDaemon:
             return {"ok": False, "error": str(exc), "status": self.snapshot()}
 
         prev_state, prev_detail = self._idle_active_state() if self.active else ("off", "Ready")
-        if preview_only:
-            set_preview_only_mode(True)
-        task = asyncio.create_task(agent.run_text(text, dry_run=dry_run))
+        task = asyncio.create_task(agent.run_text(text, dry_run=dry_run, preview_only=preview_only))
         self._active_run_task = task
         try:
             result = await task
@@ -582,8 +584,6 @@ class OmadiveDaemon:
             self._set_state(prev_state, detail="Cancelled")
             return {"ok": False, "error": "Cancelled", "status": self.snapshot()}
         finally:
-            if preview_only:
-                set_preview_only_mode(False)
             if self._active_run_task is task:
                 self._active_run_task = None
 

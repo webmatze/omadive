@@ -24,9 +24,10 @@ from omadive.providers.base import LLMProvider, Message, ProviderTurn, ToolCall,
 from omadive.providers.gemini import messages_to_gemini_contents
 from omadive.providers.openai_compat import messages_to_openai_messages
 from omadive.tools import ToolRegistry, ToolRisk, create_default_registry
+from omadive.tools import _atspi_dump as atspi_dump_mod
 from omadive.tools import pointer as pointer_mod
 from omadive.tools import vision as vision_mod
-from omadive.tools.pointer import OverlayTarget, PhysicalTakeoverError
+from omadive.tools.pointer import OverlayTarget, PhysicalTakeoverError, resolve_monitor_local_point
 from omadive.tools.vision import (
     CaptureRegion,
     desktop_logical_bounds,
@@ -58,14 +59,30 @@ def test_coordinate_mapping_with_fractional_scaling_and_multi_monitor() -> None:
     assert abs(lx - 600) <= 1 and abs(ly - 300) <= 1
     assert region.logical_to_norm(600, 300) == (500, 500)
 
+    # Multi-monitor local coordinate mapping for overlay surface placement
+    mon, local_x, local_y = resolve_monitor_local_point(3000, 500, monitors)
+    assert mon == "DP-2" and local_x == 440 and local_y == 500
+
+    # AT-SPI GI state extraction uses value_nick (no non-existent Atspi.state_get_name)
+    class FakeState:
+        def __init__(self, nick: str) -> None:
+            self.value_nick = nick
+
+    class FakeStateSet:
+        def get_states(self) -> list[FakeState]:
+            return [FakeState("showing"), FakeState("focusable")]
+
+    assert atspi_dump_mod.extract_state_names(FakeStateSet()) == {"showing", "focusable"}
+
 
 @pytest.mark.asyncio
 async def test_capture_screen_and_atspi_ui_elements(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_hyprctl(*args: str) -> Any:
         if args == ("monitors",):
-            return [{"name": "DP-1", "x": 0, "y": 0, "width": 1920, "height": 1080, "scale": 1.0, "focused": True}]
+            return [{"name": "DP-1", "x": 0, "y": 0, "width": 2560, "height": 1440, "scale": 1.0, "focused": True}]
         if args == ("activewindow",):
-            return {"address": "0xabc", "class": "firefox", "title": "GitHub", "at": [20, 40], "size": [1200, 800]}
+            # Window offset at (800, 400) to verify Wayland window-relative AT-SPI normalization
+            return {"address": "0xabc", "pid": 4242, "class": "firefox", "title": "GitHub", "at": [800, 400], "size": [1000, 500]}
         return {}
 
     captured_cmds: list[list[str]] = []
@@ -73,10 +90,7 @@ async def test_capture_screen_and_atspi_ui_elements(monkeypatch: pytest.MonkeyPa
     async def fake_run(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
         captured_cmds.append(cmd)
         if cmd[0].endswith("grim"):
-            Path(cmd[-1]).write_bytes(b"\x89PNG\r\n\x1a\nfake-png")
-            return 0, "", ""
-        if cmd[0].endswith("magick"):
-            Path(cmd[-1]).write_bytes(b"\xff\xd8\xff\xe0fake-jpeg")
+            Path(cmd[-1]).write_bytes(b"\xff\xd8\xff\xe0native-grim-jpeg")
             return 0, "", ""
         if "_atspi_dump.py" in " ".join(cmd):
             return (
@@ -84,7 +98,9 @@ async def test_capture_screen_and_atspi_ui_elements(monkeypatch: pytest.MonkeyPa
                 json.dumps(
                     {
                         "available": True,
+                        "coord_type": "window",
                         "apps": ["firefox"],
+                        "matched": True,
                         "count": 1,
                         "elements": [
                             {
@@ -93,8 +109,8 @@ async def test_capture_screen_and_atspi_ui_elements(monkeypatch: pytest.MonkeyPa
                                 "role": "push button",
                                 "name": "Submit",
                                 "focused": False,
-                                "bounds": {"x": 600, "y": 400, "width": 80, "height": 40},
-                                "center": {"x": 640, "y": 420},
+                                "bounds": {"x": 80, "y": 40, "width": 40, "height": 20},
+                                "center": {"x": 100, "y": 50},
                             }
                         ],
                     }
@@ -105,25 +121,28 @@ async def test_capture_screen_and_atspi_ui_elements(monkeypatch: pytest.MonkeyPa
 
     monkeypatch.setattr(vision_mod, "hyprctl_json", fake_hyprctl)
     monkeypatch.setattr(vision_mod, "run_subprocess", fake_run)
-    monkeypatch.setattr(vision_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(vision_mod.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "grim" else None)
 
     reg = create_default_registry()
 
-    # 1. Window-scoped capture_screen attaches transient image_bytes without leaking into to_dict()
-    cap = await reg.execute("capture_screen", {"scope": "active_window"})
+    # 1. Window-scoped capture_screen uses native grim -t jpeg -s <scale> without needing magick
+    cap = await reg.execute("capture_screen", {"scope": "active_window", "max_width": 500})
     assert cap.ok
-    assert cap.image_bytes == b"\xff\xd8\xff\xe0fake-jpeg"
+    assert cap.image_bytes == b"\xff\xd8\xff\xe0native-grim-jpeg"
     assert cap.image_mime_type == "image/jpeg"
     assert "_image_bytes" not in cap.to_dict().get("result", {})
-    assert any("-g" in c and "20,40 1200x800" in c for c in captured_cmds)
+    grim_cmd = captured_cmds[0]
+    assert "-t" in grim_cmd and "jpeg" in grim_cmd
+    assert "-s" in grim_cmd and "0.5" in grim_cmd
+    assert "-g" in grim_cmd and "800,400 1000x500" in grim_cmd
 
-    # 2. AT-SPI get_ui_elements enriches elements with normalized 0..1000 coordinates
+    # 2. AT-SPI window-relative (100, 50) inside 1000x500 window at (800, 400) -> norm (100, 100), logical (900, 450)
     ui = await reg.execute("get_ui_elements", {"query": "Submit"})
     assert ui.ok and ui.result["count"] == 1
     elem = ui.result["elements"][0]
     assert elem["name"] == "Submit"
-    assert 0 <= elem["norm_center"]["x"] <= 1000
-    assert 0 <= elem["norm_center"]["y"] <= 1000
+    assert elem["norm_center"] == {"x": 100, "y": 100}
+    assert elem["logical_center"] == {"x": 900, "y": 450}
 
 
 def test_multimodal_tool_image_conversion_across_all_providers() -> None:
@@ -145,14 +164,19 @@ def test_multimodal_tool_image_conversion_across_all_providers() -> None:
         ),
     ]
 
-    # Gemini attaches inline image part in tool turn
+    # Gemini embeds image inside FunctionResponse.parts blob (strict turn compliance)
     gem = messages_to_gemini_contents(msgs)
-    assert len(gem[2].parts) == 2
+    assert len(gem[2].parts) == 1
+    fr = gem[2].parts[0].function_response
+    assert fr is not None and fr.parts and fr.parts[0].inline_data.mime_type == "image/jpeg"
 
-    # OpenAI emits tool response followed by user image_url message
-    oai = messages_to_openai_messages("sys", msgs)
+    # OpenAI emits tool response followed by user image_url message when include_images=True, omits when False
+    oai = messages_to_openai_messages("sys", msgs, include_images=True)
     assert oai[-1]["role"] == "user"
     assert any(p.get("type") == "image_url" for p in oai[-1]["content"])
+
+    oai_text_only = messages_to_openai_messages("sys", msgs, include_images=False)
+    assert oai_text_only[-1]["role"] == "tool"
 
     # Anthropic embeds base64 image block directly inside tool_result content
     anth = messages_to_anthropic_messages(msgs)
@@ -344,15 +368,29 @@ async def test_pointer_tools_preview_mode_physical_takeover_and_daemon_overlay(
         # Button MUST have been released cleanly in finally block!
         assert ("release", "left") in vp_actions
 
-        # 4. confirm_pointer = True triggers target overlay BEFORE confirmation gate
+        # 4. confirm_pointer = True pins coordinates BEFORE confirmation so focus shifts cannot redirect click
         overlays.clear()
-        confirm_called = False
+        vp_actions.clear()
+        active_win = {"address": "0x1", "class": "firefox", "title": "Docs", "at": [100, 100], "size": [1000, 800]}
 
-        async def fake_confirm(_req: Any) -> bool:
-            nonlocal confirm_called
-            confirm_called = True
+        async def shifting_hyprctl(*args: str) -> Any:
+            if args == ("activewindow",):
+                return dict(active_win)
+            return await fake_hyprctl(*args)
+
+        monkeypatch.setattr(vision_mod, "hyprctl_json", shifting_hyprctl)
+        monkeypatch.setattr(pointer_mod, "hyprctl_json", shifting_hyprctl)
+
+        confirm_seen_args: dict[str, Any] = {}
+
+        async def approve_after_focus_shift(req: Any) -> bool:
+            confirm_seen_args.update(req.arguments)
             assert len(overlays) >= 1  # overlay was shown before confirm!
-            return False
+            # Simulate user switching focus to a terminal at (1200, 600) to type `omadive confirm`
+            active_win["address"] = "0x999"
+            active_win["at"] = [1200, 600]
+            active_win["size"] = [500, 400]
+            return True
 
         class ClickProvider(LLMProvider):
             name = "mock"
@@ -364,14 +402,52 @@ async def test_pointer_tools_preview_mode_physical_takeover_and_daemon_overlay(
             async def generate(self, **_kw: Any) -> ProviderTurn:
                 self.n += 1
                 if self.n == 1:
-                    return ProviderTurn(tool_calls=[ToolCall(id="1", name="click_at", arguments={"x": 500, "y": 500, "label": "Delete"})])
-                return ProviderTurn(text="Cancelled click.")
+                    return ProviderTurn(tool_calls=[ToolCall(id="1", name="click_at", arguments={"x": 500, "y": 500, "label": "Submit"})])
+                return ProviderTurn(text="Clicked Submit.")
 
         cfg = OmadiveConfig(safety=SafetyConfig(confirm_pointer=True, audit_log=False))
-        agent = DesktopAgent(config=cfg, registry=reg, llm_provider=ClickProvider(), on_confirm=fake_confirm)
-        res = await agent.run_text("Click Delete")
-        assert res.ok and confirm_called is True
-        assert res.actions[0]["ok"] is False
+        agent = DesktopAgent(config=cfg, registry=reg, llm_provider=ClickProvider(), on_confirm=approve_after_focus_shift)
+        res = await agent.run_text("Click Submit")
+        assert res.ok and confirm_seen_args["coord_space"] == "absolute"
+        # Click MUST land on original Firefox center (~600, ~500), NOT the shifted terminal at (1200, 600)!
+        moves = [a[1] for a in vp_actions if a[0] == "move"]
+        assert moves and abs(moves[-1][0] - 600) <= 1 and abs(moves[-1][1] - 500) <= 1
+
+        # 5. preview_only (--show) dry-runs non-pointer tools like type_text and hides capture_screen when supports_vision=False
+        class MixedShowProvider(LLMProvider):
+            name = "text-only"
+            supports_native_audio = False
+            supports_vision = False
+
+            def __init__(self) -> None:
+                self.seen_tool_names: list[str] = []
+                self.n = 0
+
+            async def generate(self, *, tools: list[Any], **_kw: Any) -> ProviderTurn:
+                self.seen_tool_names = [t.name for t in tools]
+                self.n += 1
+                if self.n == 1:
+                    return ProviderTurn(
+                        tool_calls=[
+                            ToolCall(id="p1", name="click_at", arguments={"x": 500, "y": 500}),
+                            ToolCall(id="p2", name="type_text", arguments={"text": "hello"}),
+                        ]
+                    )
+                return ProviderTurn(text="Previewed.")
+
+        vp_actions.clear()
+        mixed_prov = MixedShowProvider()
+        show_agent = DesktopAgent(
+            config=OmadiveConfig(safety=SafetyConfig(confirm_pointer=False, audit_log=False)),
+            registry=reg,
+            llm_provider=mixed_prov,
+        )
+        show_res = await show_agent.run_text("Click and type", preview_only=True)
+        assert show_res.ok
+        assert "capture_screen" not in mixed_prov.seen_tool_names
+        assert show_res.actions[0]["result"]["preview_only"] is True
+        assert show_res.actions[1]["dry_run"] is True
+        assert vp_actions == []
     finally:
         pointer_mod.set_overlay_callback(None)
 

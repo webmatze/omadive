@@ -81,7 +81,8 @@ class WaylandVirtualPointer:
         self._start_time = time.monotonic()
 
     def _now_ms(self) -> int:
-        return int((time.monotonic() - self._start_time) * 1000) & 0xFFFFFFFF
+        # Use absolute monotonic milliseconds so separate pointer calls never reset to ~0ms
+        return (time.monotonic_ns() // 1_000_000) & 0xFFFFFFFF
 
     def _alloc_id(self) -> int:
         oid = self._next_id

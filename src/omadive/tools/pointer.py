@@ -11,7 +11,7 @@ from typing import Any
 
 from omadive.tools.hyprland import hyprctl_json
 from omadive.tools.registry import ToolRegistry, ToolRisk, run_subprocess
-from omadive.tools.vision import desktop_logical_bounds, resolve_capture_region
+from omadive.tools.vision import desktop_logical_bounds, monitor_logical_bounds, resolve_capture_region
 from omadive.wayland_pointer import WaylandVirtualPointer
 
 # Distance (logical px) indicating the user physically moved the mouse during an automated pointer action
@@ -33,11 +33,17 @@ class OverlayTarget:
     label: str = ""
     kind: str = "click"  # "click" | "drag" | "preview" | "box"
     duration_ms: int = 1800
+    monitor: str = ""
+    local_x: int | None = None
+    local_y: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "x": self.x,
             "y": self.y,
+            "local_x": self.x if self.local_x is None else self.local_x,
+            "local_y": self.y if self.local_y is None else self.local_y,
+            "monitor": self.monitor,
             "width": self.width,
             "height": self.height,
             "label": self.label,
@@ -82,6 +88,23 @@ async def get_cursor_position() -> dict[str, Any]:
     return {"x": int(raw["x"]), "y": int(raw["y"])}
 
 
+def resolve_monitor_local_point(
+    lx: int,
+    ly: int,
+    monitors: list[dict[str, Any]],
+) -> tuple[str, int, int]:
+    """Return (monitor_name, local_x, local_y) for a global logical Hyprland coordinate."""
+    for m in monitors:
+        mx, my, lw, lh = monitor_logical_bounds(m)
+        if mx <= lx < mx + lw and my <= ly < my + lh:
+            return str(m.get("name", "")), lx - mx, ly - my
+    if monitors:
+        focused = next((m for m in monitors if m.get("focused")), monitors[0])
+        mx, my, _lw, _lh = monitor_logical_bounds(focused)
+        return str(focused.get("name", "")), lx - mx, ly - my
+    return "", lx, ly
+
+
 async def resolve_target_coordinates(
     x: float,
     y: float,
@@ -97,7 +120,13 @@ async def resolve_target_coordinates(
 
     if space in {"absolute", "logical", "screen", "pixel"}:
         lx, ly = int(round(x)), int(round(y))
-        return lx, ly, bounds, {"coord_space": "absolute", "logical": {"x": lx, "y": ly}}
+        mon_name, local_x, local_y = resolve_monitor_local_point(lx, ly, monitors)
+        return lx, ly, bounds, {
+            "coord_space": "absolute",
+            "logical": {"x": lx, "y": ly},
+            "monitor": mon_name,
+            "monitor_local": {"x": local_x, "y": local_y},
+        }
 
     scope_map = {
         "window": "active_window",
@@ -112,7 +141,14 @@ async def resolve_target_coordinates(
 
     region = await resolve_capture_region(scope)
     lx, ly = region.norm_to_logical(x, y)
-    return lx, ly, bounds, {"coord_space": scope, "region": region.to_dict(), "logical": {"x": lx, "y": ly}}
+    mon_name, local_x, local_y = resolve_monitor_local_point(lx, ly, monitors)
+    return lx, ly, bounds, {
+        "coord_space": scope,
+        "region": region.to_dict(),
+        "logical": {"x": lx, "y": ly},
+        "monitor": mon_name,
+        "monitor_local": {"x": local_x, "y": local_y},
+    }
 
 
 def _to_virtual_pointer_coords(lx: int, ly: int, bounds: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
@@ -123,21 +159,38 @@ def _to_virtual_pointer_coords(lx: int, ly: int, bounds: tuple[int, int, int, in
     return vx, vy, total_w, total_h
 
 
+async def _fallback_ydotool_move(lx: int, ly: int) -> None:
+    ydotool = shutil.which("ydotool")
+    if not ydotool:
+        raise RuntimeError("Wayland virtual pointer unavailable and `ydotool` is not installed.")
+    rc, _, stderr = await run_subprocess([ydotool, "mousemove", "--absolute", "-x", str(lx), "-y", str(ly)])
+    if rc != 0:
+        raise RuntimeError(stderr or f"ydotool mousemove failed ({rc})")
+
+
 async def _fallback_ydotool_click(lx: int, ly: int, button: str, count: int) -> None:
     ydotool = shutil.which("ydotool")
     if not ydotool:
         raise RuntimeError(
-            "Wayland virtual pointer failed and `ydotool` is not installed as a fallback."
+            "Wayland virtual pointer unavailable and `ydotool` is not installed as a fallback."
         )
     btn_map = {"left": "0xC0", "right": "0xC1", "middle": "0xC2"}
     code = btn_map.get(button.lower(), "0xC0")
-    rc, _, stderr = await run_subprocess([ydotool, "mousemove", "--absolute", "-x", str(lx), "-y", str(ly)])
-    if rc != 0:
-        raise RuntimeError(stderr or f"ydotool mousemove failed ({rc})")
+    await _fallback_ydotool_move(lx, ly)
     for _ in range(count):
         rc, _, stderr = await run_subprocess([ydotool, "click", code])
         if rc != 0:
             raise RuntimeError(stderr or f"ydotool click failed ({rc})")
+
+
+async def _fallback_ydotool_scroll(vertical: int, horizontal: int) -> None:
+    ydotool = shutil.which("ydotool")
+    if not ydotool:
+        raise RuntimeError("Wayland virtual pointer unavailable and `ydotool` is not installed.")
+    # ydotool mousemove -w uses negative for down, positive for up
+    rc, _, stderr = await run_subprocess([ydotool, "mousemove", "-w", "-x", str(horizontal), "-y", str(-vertical)])
+    if rc != 0:
+        raise RuntimeError(stderr or f"ydotool wheel scroll failed ({rc})")
 
 
 async def _check_physical_takeover(expected_x: int, expected_y: int) -> None:
@@ -167,10 +220,14 @@ async def move_mouse(
     """Move the Wayland mouse cursor to target coordinates."""
     lx, ly, bounds, info = await resolve_target_coordinates(x, y, coord_space)
     is_preview = bool(preview_only) or _preview_only_mode
+    local_pt = info.get("monitor_local") or {"x": lx, "y": ly}
     await _emit_overlay(
         OverlayTarget(
             x=lx,
             y=ly,
+            local_x=local_pt["x"],
+            local_y=local_pt["y"],
+            monitor=str(info.get("monitor", "")),
             label=label or ("Preview: move" if is_preview else "Move"),
             kind="preview" if is_preview else "click",
         )
@@ -184,8 +241,16 @@ async def move_mouse(
         with _create_virtual_pointer() as vp:
             vp.move_absolute(vx, vy, x_ext, y_ext)
 
-    await asyncio.to_thread(_do_move)
-    return {"moved": True, **info}
+    try:
+        await asyncio.to_thread(_do_move)
+        backend = "zwlr_virtual_pointer_v1"
+    except (RuntimeError, OSError):
+        if shutil.which("ydotool"):
+            await _fallback_ydotool_move(lx, ly)
+            backend = "ydotool"
+        else:
+            raise
+    return {"moved": True, "backend": backend, **info}
 
 
 async def click_at(
@@ -206,10 +271,14 @@ async def click_at(
 
     lx, ly, bounds, info = await resolve_target_coordinates(x, y, coord_space)
     is_preview = bool(preview_only) or _preview_only_mode
+    local_pt = info.get("monitor_local") or {"x": lx, "y": ly}
     await _emit_overlay(
         OverlayTarget(
             x=lx,
             y=ly,
+            local_x=local_pt["x"],
+            local_y=local_pt["y"],
+            monitor=str(info.get("monitor", "")),
             label=label or (f"Preview: {btn} click" if is_preview else f"{btn.title()} click"),
             kind="preview" if is_preview else "click",
         )
@@ -218,23 +287,36 @@ async def click_at(
         return {"preview_only": True, "action": "click_at", "button": btn, "clicks": count, **info}
 
     vx, vy, x_ext, y_ext = _to_virtual_pointer_coords(lx, ly, bounds)
+    any_button_sent = False
 
     def _do_click() -> None:
+        nonlocal any_button_sent
+        pressed = False
         with _create_virtual_pointer() as vp:
-            vp.move_absolute(vx, vy, x_ext, y_ext)
-            for idx in range(count):
-                vp.button_press(btn)
-                vp.button_release(btn)
-                if idx + 1 < count:
-                    import time
+            try:
+                vp.move_absolute(vx, vy, x_ext, y_ext)
+                for idx in range(count):
+                    any_button_sent = True
+                    vp.button_press(btn)
+                    pressed = True
+                    vp.button_release(btn)
+                    pressed = False
+                    if idx + 1 < count:
+                        import time
 
-                    time.sleep(0.06)
+                        time.sleep(0.06)
+            finally:
+                if pressed:
+                    try:
+                        vp.button_release(btn)
+                    except Exception:
+                        pass
 
     try:
         await asyncio.to_thread(_do_click)
         backend = "zwlr_virtual_pointer_v1"
-    except RuntimeError:
-        if shutil.which("ydotool"):
+    except (RuntimeError, OSError):
+        if not any_button_sent and shutil.which("ydotool"):
             await _fallback_ydotool_click(lx, ly, btn, count)
             backend = "ydotool"
         else:
@@ -269,10 +351,15 @@ async def drag_mouse(
     box_y = min(sy, ey)
     box_w = max(24, abs(ex - sx))
     box_h = max(24, abs(ey - sy))
+    s_local = start_info.get("monitor_local") or {"x": sx, "y": sy}
+    e_local = end_info.get("monitor_local") or {"x": ex, "y": ey}
     await _emit_overlay(
         OverlayTarget(
             x=box_x,
             y=box_y,
+            local_x=min(s_local["x"], e_local["x"]),
+            local_y=min(s_local["y"], e_local["y"]),
+            monitor=str(start_info.get("monitor", "")),
             width=box_w,
             height=box_h,
             label=label or ("Preview: drag" if is_preview else "Drag"),
@@ -347,10 +434,14 @@ async def scroll_at(
     if x is not None and y is not None:
         lx, ly, bounds, info = await resolve_target_coordinates(x, y, coord_space)
         target_coords = (lx, ly, bounds)
+        local_pt = info.get("monitor_local") or {"x": lx, "y": ly}
         await _emit_overlay(
             OverlayTarget(
                 x=lx,
                 y=ly,
+                local_x=local_pt["x"],
+                local_y=local_pt["y"],
+                monitor=str(info.get("monitor", "")),
                 label=f"Scroll ({v:+d}, {h:+d})",
                 kind="preview" if (preview_only or _preview_only_mode) else "click",
             )
@@ -367,8 +458,18 @@ async def scroll_at(
                 vp.move_absolute(vx, vy, x_ext, y_ext)
             vp.scroll(vertical=v, horizontal=h)
 
-    await asyncio.to_thread(_do_scroll)
-    return {"scrolled": True, "vertical": v, "horizontal": h, **info}
+    try:
+        await asyncio.to_thread(_do_scroll)
+        backend = "zwlr_virtual_pointer_v1"
+    except (RuntimeError, OSError):
+        if shutil.which("ydotool"):
+            if target_coords is not None:
+                await _fallback_ydotool_move(target_coords[0], target_coords[1])
+            await _fallback_ydotool_scroll(v, h)
+            backend = "ydotool"
+        else:
+            raise
+    return {"scrolled": True, "vertical": v, "horizontal": h, "backend": backend, **info}
 
 
 async def show_target_overlay(
@@ -394,14 +495,18 @@ async def show_target_overlay(
             lw = int(round(width))
             lh = int(round(height))
 
+    local_pt = info.get("monitor_local") or {"x": lx, "y": ly}
     target = OverlayTarget(
         x=lx,
         y=ly,
+        local_x=local_pt["x"],
+        local_y=local_pt["y"],
+        monitor=str(info.get("monitor", "")),
         width=lw,
         height=lh,
         label=label or "Target",
         kind="box" if (lw > 0 and lh > 0) else "preview",
-        duration_ms=max(400, min(10000, int(duration_ms))),
+        duration_ms=max(400, min(60000, int(duration_ms))),
     )
     await _emit_overlay(target)
     return {"overlay": target.to_dict(), **info}

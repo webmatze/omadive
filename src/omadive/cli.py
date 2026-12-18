@@ -526,7 +526,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "mcp":
         dry_run = config.safety.mode == "dry-run"
         allow_destructive = bool(args.allow_destructive) or config.safety.mode == "permissive"
-        blocked_tools = set() if allow_destructive else set(config.safety.confirm_tools)
+        blocked_tools: set[str] = set()
+        if not allow_destructive:
+            blocked_tools.update(config.safety.confirm_tools)
+            if config.safety.confirm_pointer:
+                blocked_tools.update({"click_at", "drag_mouse"})
         audit_logger = AuditLogger(config.safety.audit_log_path, enabled=config.safety.audit_log)
         if args.transport == "http":
             asyncio.run(

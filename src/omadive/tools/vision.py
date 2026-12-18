@@ -27,6 +27,7 @@ class CaptureRegion:
     window_address: str = ""
     window_class: str = ""
     window_title: str = ""
+    window_pid: int | None = None
 
     def to_grim_geometry(self) -> str:
         return f"{self.x},{self.y} {self.width}x{self.height}"
@@ -106,6 +107,7 @@ async def resolve_capture_region(scope: str = "active_window") -> CaptureRegion:
         at = active.get("at") or []
         size = active.get("size") or []
         if len(at) == 2 and len(size) == 2 and int(size[0]) > 0 and int(size[1]) > 0:
+            raw_pid = active.get("pid")
             return CaptureRegion(
                 scope="active_window",
                 x=int(at[0]),
@@ -116,6 +118,7 @@ async def resolve_capture_region(scope: str = "active_window") -> CaptureRegion:
                 window_address=str(active.get("address", "")),
                 window_class=str(active.get("class", "")),
                 window_title=str(active.get("title", "")),
+                window_pid=int(raw_pid) if raw_pid is not None else None,
             )
         # No active window (empty workspace): fall back cleanly to focused monitor
         norm_scope = "monitor"
@@ -142,43 +145,42 @@ async def resolve_capture_region(scope: str = "active_window") -> CaptureRegion:
     )
 
 
-async def _run_grim_bytes(geometry: str | None, *, max_width: int = 1280) -> tuple[bytes, str]:
-    """Capture Wayland screenshot via `grim` and optionally downscale/JPEG-compress for fast VLM calls."""
+async def _run_grim_bytes(
+    geometry: str | None,
+    *,
+    region_width: int = 1920,
+    max_width: int = 1280,
+) -> tuple[bytes, str]:
+    """Capture Wayland screenshot directly as scaled JPEG via `grim -t jpeg -q 82 -s <factor>`."""
     grim_bin = shutil.which("grim")
     if not grim_bin:
         raise RuntimeError("`grim` is not installed. Install grim for Wayland screen capture.")
 
+    target_max = max(320, int(max_width))
+    scale = min(1.0, target_max / max(1, int(region_width)))
+    scale_str = f"{max(0.1, scale):.3f}".rstrip("0").rstrip(".")
+
     with tempfile.TemporaryDirectory(prefix="omadive-vision-") as tmpdir:
-        raw_path = Path(tmpdir) / "capture.png"
-        cmd = [grim_bin]
+        jpg_path = Path(tmpdir) / "capture.jpg"
+        cmd = [grim_bin, "-t", "jpeg", "-q", "82", "-s", scale_str]
         if geometry:
             cmd.extend(["-g", geometry])
-        cmd.append(str(raw_path))
+        cmd.append(str(jpg_path))
 
         rc, _, stderr = await run_subprocess(cmd, timeout=8.0)
-        if rc != 0 or not raw_path.is_file():
-            raise RuntimeError(stderr or f"grim screenshot failed (exit {rc})")
+        if rc == 0 and jpg_path.is_file():
+            return jpg_path.read_bytes(), "image/jpeg"
 
-        # Compress & downscale to JPEG via ImageMagick (`magick`) if available to keep VLM latency low
-        magick_bin = shutil.which("magick")
-        if magick_bin:
-            jpg_path = Path(tmpdir) / "capture.jpg"
-            m_rc, _, _ = await run_subprocess(
-                [
-                    magick_bin,
-                    str(raw_path),
-                    "-resize",
-                    f"{max(320, int(max_width))}x>",
-                    "-quality",
-                    "82",
-                    str(jpg_path),
-                ],
-                timeout=8.0,
-            )
-            if m_rc == 0 and jpg_path.is_file():
-                return jpg_path.read_bytes(), "image/jpeg"
-
-        return raw_path.read_bytes(), "image/png"
+        # Fallback to PNG if a build of grim lacks JPEG support
+        png_path = Path(tmpdir) / "capture.png"
+        png_cmd = [grim_bin, "-s", scale_str]
+        if geometry:
+            png_cmd.extend(["-g", geometry])
+        png_cmd.append(str(png_path))
+        p_rc, _, p_stderr = await run_subprocess(png_cmd, timeout=8.0)
+        if p_rc != 0 or not png_path.is_file():
+            raise RuntimeError(p_stderr or stderr or f"grim screenshot failed (exit {p_rc})")
+        return png_path.read_bytes(), "image/png"
 
 
 async def capture_screen(
@@ -188,7 +190,11 @@ async def capture_screen(
     """Capture a privacy-scoped Wayland screenshot (active window by default) for visual grounding."""
     region = await resolve_capture_region(scope)
     geometry = None if region.scope == "full" else region.to_grim_geometry()
-    image_bytes, mime_type = await _run_grim_bytes(geometry, max_width=max_width)
+    image_bytes, mime_type = await _run_grim_bytes(
+        geometry,
+        region_width=region.width,
+        max_width=max_width,
+    )
     return {
         "region": region.to_dict(),
         "coordinate_system": "normalized_0_1000",
@@ -222,6 +228,8 @@ async def get_ui_elements(
     payload_arg = json.dumps(
         {
             "app_query": target_app,
+            "window_title": region.window_title,
+            "window_pid": region.window_pid,
             "text_query": query.strip(),
             "interactive_only": bool(interactive_only),
             "max_elements": max(1, min(150, int(max_elements))),
@@ -251,7 +259,8 @@ async def get_ui_elements(
             "error": f"Invalid JSON from AT-SPI helper: {exc}",
         }
 
-    # Enrich each element with normalized 0..1000 coordinates relative to the active region
+    coord_type = str(parsed.get("coord_type", "window")).lower()
+    # Enrich each element with normalized 0..1000 coordinates relative to the active window
     enriched: list[dict[str, Any]] = []
     for elem in parsed.get("elements") or []:
         center = elem.get("center") or {}
@@ -259,7 +268,13 @@ async def get_ui_elements(
         cy = center.get("y")
         item = dict(elem)
         if cx is not None and cy is not None:
-            nx, ny = region.logical_to_norm(cx, cy)
+            if coord_type == "window":
+                nx = int(max(0, min(1000, round((float(cx) / max(1.0, float(region.width))) * 1000.0))))
+                ny = int(max(0, min(1000, round((float(cy) / max(1.0, float(region.height))) * 1000.0))))
+                item["logical_center"] = {"x": region.x + int(cx), "y": region.y + int(cy)}
+            else:
+                nx, ny = region.logical_to_norm(cx, cy)
+                item["logical_center"] = {"x": int(cx), "y": int(cy)}
             item["norm_center"] = {"x": nx, "y": ny}
         enriched.append(item)
 

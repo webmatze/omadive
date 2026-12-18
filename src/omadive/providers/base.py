@@ -60,6 +60,7 @@ class LLMProvider(ABC):
 
     name: str = "base"
     supports_native_audio: bool = False
+    supports_vision: bool = True
 
     @abstractmethod
     async def generate(

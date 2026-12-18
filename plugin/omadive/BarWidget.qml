@@ -34,8 +34,11 @@ Ui.BarWidget {
     property real overlayY: 0
     property real overlayW: 0
     property real overlayH: 0
+    property string overlayMonitor: ""
     property string overlayLabel: ""
     property string overlayKind: "click"
+
+    readonly property bool overlayMatchesScreen: !overlayMonitor || !root.screen || !root.screen.name || root.screen.name === overlayMonitor
 
     readonly property bool isConfirming: daemonState === "confirming"
 
@@ -107,15 +110,17 @@ Ui.BarWidget {
                 root.pendingConfirmationId = "";
             }
             if (payload.overlay_target && payload.overlay_target.x !== undefined && payload.overlay_target.y !== undefined) {
-                root.overlayX = Number(payload.overlay_target.x);
-                root.overlayY = Number(payload.overlay_target.y);
+                root.overlayX = Number(payload.overlay_target.local_x !== undefined ? payload.overlay_target.local_x : payload.overlay_target.x);
+                root.overlayY = Number(payload.overlay_target.local_y !== undefined ? payload.overlay_target.local_y : payload.overlay_target.y);
                 root.overlayW = Number(payload.overlay_target.width || 0);
                 root.overlayH = Number(payload.overlay_target.height || 0);
+                root.overlayMonitor = payload.overlay_target.monitor ? String(payload.overlay_target.monitor) : "";
                 root.overlayLabel = payload.overlay_target.label ? String(payload.overlay_target.label) : "";
                 root.overlayKind = payload.overlay_target.kind ? String(payload.overlay_target.kind) : "click";
                 root.overlayVisible = true;
             } else {
                 root.overlayVisible = false;
+                root.overlayMonitor = "";
             }
         } catch (err) {
             // Ignore malformed status lines
@@ -192,7 +197,8 @@ Ui.BarWidget {
     // Click-through Layer-Shell overlay showing live pointer targets & preview highlights
     PanelWindow {
         id: targetOverlay
-        visible: root.overlayVisible
+        screen: root.screen
+        visible: root.overlayVisible && root.overlayMatchesScreen
         color: "transparent"
         exclusionMode: ExclusionMode.Ignore
         WlrLayershell.layer: WlrLayer.Overlay

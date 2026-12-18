@@ -124,6 +124,7 @@ def create_llm_provider(config: OmadiveConfig) -> LLMProvider:
             model=model,
             api_key=config.resolve_api_key(),
             require_api_key=True,
+            supports_vision=True if config.provider.supports_vision is None else config.provider.supports_vision,
             temperature=config.provider.temperature,
             timeout_seconds=config.provider.timeout_seconds,
             extra_headers=config.provider.extra_headers,
@@ -136,6 +137,7 @@ def create_llm_provider(config: OmadiveConfig) -> LLMProvider:
             model=model,
             api_key=config.resolve_api_key(),
             require_api_key=True,
+            supports_vision=True if config.provider.supports_vision is None else config.provider.supports_vision,
             temperature=config.provider.temperature,
             timeout_seconds=config.provider.timeout_seconds,
             extra_headers=config.provider.extra_headers,
@@ -152,12 +154,15 @@ def create_llm_provider(config: OmadiveConfig) -> LLMProvider:
         )
 
     if provider_name == "ollama":
+        resolved_ollama_model = model if model != "auto" else DEFAULT_PROVIDER_MODELS["ollama"]
+        auto_vision = any(tok in resolved_ollama_model.lower() for tok in ("vl", "vision", "llava", "gemma3", "pixtral", "minicpm-v"))
         return OpenAICompatibleProvider(
             name="ollama",
             base_url=config.provider.base_url or "http://127.0.0.1:11434/v1",
-            model=model if model != "auto" else DEFAULT_PROVIDER_MODELS["ollama"],
+            model=resolved_ollama_model,
             api_key=config.resolve_api_key() or "ollama",
             require_api_key=False,
+            supports_vision=auto_vision if config.provider.supports_vision is None else config.provider.supports_vision,
             temperature=config.provider.temperature,
             timeout_seconds=config.provider.timeout_seconds,
             extra_headers=config.provider.extra_headers,
@@ -175,12 +180,14 @@ def create_llm_provider(config: OmadiveConfig) -> LLMProvider:
                     "Start one with `omarchy models use best text` or set provider.base_url."
                 )
             base_url, resolved_model = discovered
+        auto_vision = any(tok in resolved_model.lower() for tok in ("vl", "vision", "llava", "gemma3"))
         return OpenAICompatibleProvider(
             name="omarchy",
             base_url=base_url,
             model=resolved_model,
             api_key=config.resolve_api_key(),
             require_api_key=False,
+            supports_vision=auto_vision if config.provider.supports_vision is None else config.provider.supports_vision,
             temperature=config.provider.temperature,
             timeout_seconds=config.provider.timeout_seconds,
             extra_headers=config.provider.extra_headers,

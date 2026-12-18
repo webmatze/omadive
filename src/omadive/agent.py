@@ -14,7 +14,10 @@ from typing import Any
 from omadive.audit import AuditLogger
 from omadive.config import OmadiveConfig
 from omadive.providers.base import LLMProvider, Message, STTProvider, ToolResponse
+from omadive.tools.pointer import is_preview_only_mode, resolve_target_coordinates
 from omadive.tools.registry import ToolRegistry, ToolResult, ToolRisk
+
+_POINTER_PREVIEW_TOOLS = frozenset({"move_mouse", "click_at", "drag_mouse", "scroll_at", "show_target_overlay"})
 
 
 @dataclass(slots=True)
@@ -178,6 +181,7 @@ class DesktopAgent:
         *,
         source: str = "text",
         dry_run: bool | None = None,
+        preview_only: bool = False,
     ) -> AgentRunResult:
         """Execute a natural-language desktop command given as text."""
         text = command_text.strip()
@@ -198,6 +202,7 @@ class DesktopAgent:
             source=source,
             transcript=text if source == "voice" else None,
             dry_run_override=dry_run,
+            preview_only=preview_only,
         )
 
     async def run_audio(self, wav_bytes: bytes, *, mime_type: str = "audio/wav") -> AgentRunResult:
@@ -254,12 +259,18 @@ class DesktopAgent:
         source: str,
         transcript: str | None = None,
         dry_run_override: bool | None = None,
+        preview_only: bool = False,
     ) -> AgentRunResult:
         started = time.monotonic()
         system_prompt = build_system_prompt(self.config.language)
-        tools = self.registry.list_specs()
+        all_tools = self.registry.list_specs()
+        if not getattr(self.llm, "supports_vision", True):
+            tools = [t for t in all_tools if t.name != "capture_screen"]
+        else:
+            tools = all_tools
         executed_actions: list[dict[str, Any]] = []
         dry_run = (self.config.safety.mode == "dry-run") or bool(dry_run_override)
+        effective_preview = bool(preview_only) or is_preview_only_mode()
         allow_destructive = self.config.safety.allow_close_window or self.config.safety.mode == "permissive"
         max_steps = max(1, int(self.config.safety.max_steps))
         max_consecutive_errors = max(1, int(self.config.safety.max_consecutive_errors))
@@ -362,7 +373,18 @@ class DesktopAgent:
                             error=f"Refused to execute '{tc.name}' due to malformed arguments: {tc.parse_error}",
                         )
                     else:
-                        needs_confirm, reason = self._needs_confirmation(tc.name, dry_run=dry_run)
+                        exec_args = dict(tc.arguments)
+                        tool_dry_run = dry_run
+                        if effective_preview:
+                            if tc.name in {"move_mouse", "click_at", "drag_mouse", "scroll_at"}:
+                                exec_args["preview_only"] = True
+                            elif tc.name != "show_target_overlay":
+                                tool_dry_run = True
+
+                        needs_confirm, reason = self._needs_confirmation(
+                            tc.name,
+                            dry_run=tool_dry_run or bool(exec_args.get("preview_only")),
+                        )
                         if needs_confirm:
                             if self.on_confirm is None:
                                 result = ToolResult(
@@ -375,29 +397,67 @@ class DesktopAgent:
                                 )
                             else:
                                 spec = self.registry.get(tc.name)
+                                # Pin pointer coordinates to absolute logical layout ONCE before confirmation
+                                # so focus changes while confirming cannot redirect the approved click/drag.
+                                if tc.name in {"click_at", "drag_mouse"}:
+                                    c_space = str(exec_args.get("coord_space", "active_window"))
+                                    try:
+                                        if tc.name == "click_at" and "x" in exec_args and "y" in exec_args:
+                                            plx, ply, _, _ = await resolve_target_coordinates(
+                                                exec_args["x"], exec_args["y"], c_space
+                                            )
+                                            exec_args["x"] = plx
+                                            exec_args["y"] = ply
+                                            exec_args["coord_space"] = "absolute"
+                                            overlay_args = {
+                                                "x": plx,
+                                                "y": ply,
+                                                "coord_space": "absolute",
+                                                "label": f"Confirm click: {exec_args.get('label', '')}".strip(": "),
+                                                "duration_ms": int(max(1000, self.config.safety.confirm_timeout_seconds * 1000)),
+                                            }
+                                        elif (
+                                            tc.name == "drag_mouse"
+                                            and "start_x" in exec_args
+                                            and "start_y" in exec_args
+                                            and "end_x" in exec_args
+                                            and "end_y" in exec_args
+                                        ):
+                                            slx, sly, _, _ = await resolve_target_coordinates(
+                                                exec_args["start_x"], exec_args["start_y"], c_space
+                                            )
+                                            elx, ely, _, _ = await resolve_target_coordinates(
+                                                exec_args["end_x"], exec_args["end_y"], c_space
+                                            )
+                                            exec_args["start_x"] = slx
+                                            exec_args["start_y"] = sly
+                                            exec_args["end_x"] = elx
+                                            exec_args["end_y"] = ely
+                                            exec_args["coord_space"] = "absolute"
+                                            overlay_args = {
+                                                "x": min(slx, elx),
+                                                "y": min(sly, ely),
+                                                "width": max(24, abs(elx - slx)),
+                                                "height": max(24, abs(ely - sly)),
+                                                "coord_space": "absolute",
+                                                "label": f"Confirm drag: {exec_args.get('label', '')}".strip(": "),
+                                                "duration_ms": int(max(1000, self.config.safety.confirm_timeout_seconds * 1000)),
+                                            }
+                                        else:
+                                            overlay_args = None
+                                        if overlay_args and self.registry.get("show_target_overlay"):
+                                            await self.registry.execute("show_target_overlay", overlay_args)
+                                    except Exception:
+                                        pass
+
                                 req = ConfirmationRequest(
                                     id=uuid.uuid4().hex[:8],
                                     tool=tc.name,
-                                    arguments=dict(tc.arguments),
+                                    arguments=dict(exec_args),
                                     risk=spec.risk.value if spec else "action",
                                     reason=reason,
                                     timeout_seconds=self.config.safety.confirm_timeout_seconds,
                                 )
-                                # Show visual target overlay before asking confirmation on pointer tools
-                                if tc.name in {"click_at", "drag_mouse"} and self.registry.get("show_target_overlay"):
-                                    preview_x = tc.arguments.get("x", tc.arguments.get("start_x"))
-                                    preview_y = tc.arguments.get("y", tc.arguments.get("start_y"))
-                                    if preview_x is not None and preview_y is not None:
-                                        await self.registry.execute(
-                                            "show_target_overlay",
-                                            {
-                                                "x": preview_x,
-                                                "y": preview_y,
-                                                "label": f"Confirm {tc.name}: {tc.arguments.get('label', '')}".strip(": "),
-                                                "coord_space": str(tc.arguments.get("coord_space", "active_window")),
-                                                "duration_ms": int(min(10000, self.config.safety.confirm_timeout_seconds * 1000)),
-                                            },
-                                        )
                                 await self._emit(
                                     AgentEvent(
                                         state="confirming",
@@ -412,8 +472,8 @@ class DesktopAgent:
                                     )
                                     result = await self.registry.execute(
                                         tc.name,
-                                        tc.arguments,
-                                        dry_run=dry_run,
+                                        exec_args,
+                                        dry_run=tool_dry_run,
                                         allow_destructive=allow_destructive,
                                     )
                                 else:
@@ -428,8 +488,8 @@ class DesktopAgent:
                             )
                             result = await self.registry.execute(
                                 tc.name,
-                                tc.arguments,
-                                dry_run=dry_run,
+                                exec_args,
+                                dry_run=tool_dry_run,
                                 allow_destructive=allow_destructive,
                             )
 

@@ -30,12 +30,17 @@ def tool_specs_to_openai_tools(specs: list[ToolSpec]) -> list[dict[str, Any]]:
     ]
 
 
-def messages_to_openai_messages(system_prompt: str, messages: list[Message]) -> list[dict[str, Any]]:
-    """Convert provider-neutral Messages to OpenAI Chat Completions message list (with vision images)."""
+def messages_to_openai_messages(
+    system_prompt: str,
+    messages: list[Message],
+    *,
+    include_images: bool = True,
+) -> list[dict[str, Any]]:
+    """Convert provider-neutral Messages to OpenAI Chat Completions message list (with optional vision images)."""
     out: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     for msg in messages:
         if msg.role == "user":
-            if msg.image_bytes:
+            if msg.image_bytes and include_images:
                 b64 = base64.b64encode(msg.image_bytes).decode("ascii")
                 parts: list[dict[str, Any]] = []
                 if msg.text:
@@ -81,7 +86,7 @@ def messages_to_openai_messages(system_prompt: str, messages: list[Message]) -> 
                 )
                 if tr.image_bytes:
                     attached_images.append((tr.name, tr.image_bytes, tr.image_mime_type))
-            if attached_images:
+            if attached_images and include_images:
                 img_parts: list[dict[str, Any]] = [
                     {"type": "text", "text": "Attached screenshot(s) returned by the tool call above:"}
                 ]
@@ -126,6 +131,7 @@ class OpenAICompatibleProvider(LLMProvider):
         model: str = "gpt-4.1-mini",
         api_key: str | None = None,
         require_api_key: bool = True,
+        supports_vision: bool = True,
         temperature: float = 0.1,
         timeout_seconds: float = 60.0,
         extra_headers: dict[str, str] | None = None,
@@ -139,6 +145,7 @@ class OpenAICompatibleProvider(LLMProvider):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
+        self.supports_vision = supports_vision
         self.temperature = temperature
         self.timeout_seconds = timeout_seconds
         self.extra_headers = dict(extra_headers or {})
@@ -161,7 +168,11 @@ class OpenAICompatibleProvider(LLMProvider):
 
         payload: dict[str, Any] = {
             "model": self.model,
-            "messages": messages_to_openai_messages(system_prompt, messages),
+            "messages": messages_to_openai_messages(
+                system_prompt,
+                messages,
+                include_images=self.supports_vision,
+            ),
             "temperature": self.temperature,
         }
         if tools:

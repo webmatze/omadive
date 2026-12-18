@@ -58,18 +58,32 @@ def messages_to_gemini_contents(messages: list[Message]) -> list[types.Content]:
                 parts.append(types.Part.from_function_call(name=tc.name, args=tc.arguments))
             contents.append(types.Content(role="model", parts=parts))
         elif msg.role == "tool":
-            attached_images: list[tuple[bytes, str]] = []
             for tr in msg.tool_responses:
-                parts.append(
-                    types.Part.from_function_response(
-                        name=tr.name,
-                        response=tr.payload,
-                    )
-                )
                 if tr.image_bytes:
-                    attached_images.append((tr.image_bytes, tr.image_mime_type))
-            for raw_img, mime in attached_images:
-                parts.append(types.Part.from_bytes(data=raw_img, mime_type=mime))
+                    # Use Gemini's native multimodal FunctionResponse.parts blob
+                    parts.append(
+                        types.Part(
+                            function_response=types.FunctionResponse(
+                                name=tr.name,
+                                response=tr.payload,
+                                parts=[
+                                    types.FunctionResponsePart(
+                                        inline_data=types.FunctionResponseBlob(
+                                            mime_type=tr.image_mime_type,
+                                            data=tr.image_bytes,
+                                        )
+                                    )
+                                ],
+                            )
+                        )
+                    )
+                else:
+                    parts.append(
+                        types.Part.from_function_response(
+                            name=tr.name,
+                            response=tr.payload,
+                        )
+                    )
             contents.append(types.Content(role="user", parts=parts))
     return contents
 
