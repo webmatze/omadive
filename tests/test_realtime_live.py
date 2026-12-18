@@ -353,8 +353,25 @@ def test_create_realtime_session_factory_and_audio_commands(monkeypatch: pytest.
     # Verify capture command honors live sample-rate override (24 kHz for OpenAI Realtime)
     cmd = build_capture_command(AudioConfig(backend="pw-record"), sample_rate=24000)
     assert "24000" in cmd
-    play_cmd = build_playback_command(sample_rate=24000)
-    assert any("24000" in part for part in play_cmd)
+
+    # Verify playback command builder across pw-cat, paplay fallback, and missing binary
+    monkeypatch.setattr(
+        "omadive.audio.playback.shutil.which",
+        lambda name: "/usr/bin/pw-cat" if name == "pw-cat" else None,
+    )
+    play_pw = build_playback_command(sample_rate=24000)
+    assert play_pw[0] == "/usr/bin/pw-cat" and "24000" in play_pw
+
+    monkeypatch.setattr(
+        "omadive.audio.playback.shutil.which",
+        lambda name: "/usr/bin/paplay" if name == "paplay" else None,
+    )
+    play_pa = build_playback_command(sample_rate=24000)
+    assert play_pa[0] == "/usr/bin/paplay" and "--rate=24000" in play_pa
+
+    monkeypatch.setattr("omadive.audio.playback.shutil.which", lambda _name: None)
+    with pytest.raises(RuntimeError, match="pw-cat"):
+        build_playback_command(sample_rate=24000)
 
 
 # ---------------------------------------------------------------------------
