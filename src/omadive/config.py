@@ -55,6 +55,14 @@ class AudioConfig(BaseModel):
     backend: Literal["pw-record", "parec"] = "pw-record"
     # Optional PipeWire node/target or Pulse source name (None = system default mic)
     pw_target: str | None = None
+    # VAD backend for `vad` mode: "rms" (zero-dependency default) or "silero" (optional neural VAD)
+    vad_backend: Literal["rms", "silero"] = "rms"
+    vad_threshold: float = 0.5
+    # Optional offline wake-word gate (`openWakeWord`) for hands-free `vad` mode
+    wake_word_enabled: bool = False
+    wake_word_models: list[str] = Field(default_factory=list)
+    wake_word_threshold: float = 0.5
+    wake_word_window_seconds: float = 8.0
 
 
 def default_state_dir() -> Path:
@@ -82,7 +90,16 @@ class ProviderConfig(BaseModel):
 
     provider: Literal["gemini", "openai", "anthropic", "openrouter", "ollama", "omarchy"] = "gemini"
     model: str = ""
-    stt_provider: Literal["auto", "native", "whisper-cli", "whisper-local", "openai-whisper"] = "auto"
+    stt_provider: Literal[
+        "auto",
+        "native",
+        "whisper-cli",
+        "whisper-local",
+        "sherpa-onnx",
+        "sensevoice",
+        "faster-whisper",
+        "openai-whisper",
+    ] = "auto"
     api_key_env: str | None = None
     base_url: str | None = None
     temperature: float = 0.1
@@ -99,6 +116,12 @@ class ProviderConfig(BaseModel):
     )
     whisper_threads: int = 4
     whisper_no_gpu: bool = False
+    # Optional local sherpa-onnx (SenseVoice-Small) & faster-whisper settings
+    sherpa_model_dir: str | None = None
+    sherpa_provider: str = "cpu"
+    faster_whisper_model: str = "small"
+    faster_whisper_device: str = "auto"
+    faster_whisper_compute_type: str = "int8"
     # Optional OpenAI-compatible transcription endpoint settings
     stt_base_url: str | None = None
     stt_api_key_env: str | None = None
@@ -261,7 +284,26 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
     if env_model := os.environ.get("OMADIVE_MODEL"):
         cfg.provider.model = env_model.strip()
     if env_stt := os.environ.get("OMADIVE_STT_PROVIDER"):
-        cfg.provider.stt_provider = env_stt.strip().lower()  # type: ignore[assignment]
+        norm_stt = env_stt.strip().lower()
+        allowed_stt = {
+            "auto",
+            "native",
+            "whisper-cli",
+            "whisper-local",
+            "sherpa-onnx",
+            "sensevoice",
+            "faster-whisper",
+            "openai-whisper",
+        }
+        if norm_stt not in allowed_stt:
+            raise ValueError(
+                f"Invalid OMADIVE_STT_PROVIDER='{env_stt}'. Expected one of: {', '.join(sorted(allowed_stt))}."
+            )
+        cfg.provider.stt_provider = norm_stt  # type: ignore[assignment]
+    if env_sherpa_model := os.environ.get("OMADIVE_SHERPA_MODEL"):
+        cfg.provider.sherpa_model_dir = env_sherpa_model.strip()
+    if env_fw_model := os.environ.get("OMADIVE_FASTER_WHISPER_MODEL"):
+        cfg.provider.faster_whisper_model = env_fw_model.strip()
     if env_base_url := os.environ.get("OMADIVE_BASE_URL"):
         cfg.provider.base_url = env_base_url.strip()
     if env_whisper_bin := os.environ.get("OMADIVE_WHISPER_BIN"):
@@ -327,5 +369,16 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.audio.silence_ms = int(env_silence_ms.strip())
     if env_speech_thresh := os.environ.get("OMADIVE_SPEECH_THRESHOLD"):
         cfg.audio.speech_threshold = int(env_speech_thresh.strip())
+    if env_vad_backend := os.environ.get("OMADIVE_VAD_BACKEND"):
+        norm_vb = env_vad_backend.strip().lower()
+        if norm_vb not in {"rms", "silero"}:
+            raise ValueError(f"Invalid OMADIVE_VAD_BACKEND='{env_vad_backend}'. Expected 'rms' or 'silero'.")
+        cfg.audio.vad_backend = norm_vb  # type: ignore[assignment]
+    if env_vad_thresh := os.environ.get("OMADIVE_VAD_THRESHOLD"):
+        cfg.audio.vad_threshold = float(env_vad_thresh.strip())
+    if env_wake := os.environ.get("OMADIVE_WAKE_WORD"):
+        cfg.audio.wake_word_enabled = _parse_bool_env(env_wake)
+    if env_wake_models := os.environ.get("OMADIVE_WAKE_WORD_MODELS"):
+        cfg.audio.wake_word_models = [m.strip() for m in env_wake_models.split(",") if m.strip()]
 
     return cfg

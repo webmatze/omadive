@@ -848,7 +848,16 @@ class OmadiveDaemon:
             async for event in self._audio_stream_factory(self.config.audio):
                 if not self.active:
                     break
-                if event.kind == "speech_start":
+                if event.kind == "wake_word":
+                    if (
+                        not self._is_tts_active_or_tail()
+                        and self._pending_confirmation is None
+                        and (self._active_run_task is None or self._active_run_task.done())
+                    ):
+                        label = event.wake_word or "wake word"
+                        self._set_state("speech", detail=f"Wake word ({label}) — speak now...")
+                        self._notify_osd(f"Omadive: Listening ({label})...")
+                elif event.kind == "speech_start":
                     if (
                         not self._is_tts_active_or_tail()
                         and self._pending_confirmation is None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import shutil
@@ -12,7 +13,7 @@ from typing import Any, Literal
 
 from omadive.config import OmadiveConfig
 from omadive.providers.factory import discover_omarchy_model_endpoint
-from omadive.providers.stt import discover_whisper_model
+from omadive.providers.stt import discover_sherpa_model, discover_whisper_model
 from omadive.wayland_pointer import probe_virtual_pointer_support
 
 
@@ -116,41 +117,126 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
             )
         )
 
-    # 3. Local offline STT (whisper-cli + ggml model)
-    whisper_path = shutil.which(config.provider.whisper_bin)
-    whisper_model = discover_whisper_model(config.provider.whisper_model)
-    needs_local_stt = config.provider.stt_provider in {"whisper-cli", "whisper-local"} or (
-        config.provider.stt_provider == "auto" and config.provider.provider != "gemini"
-    )
-    if whisper_path and whisper_model:
-        checks.append(
-            DiagnosticCheck(
-                name="local_stt",
-                status="ok",
-                detail=f"{config.provider.whisper_bin} ready with model {whisper_model}",
+    # 3. Local offline STT (whisper-cli default, or optional sherpa-onnx / faster-whisper)
+    stt_pref = config.provider.stt_provider.lower()
+    if stt_pref in {"sherpa-onnx", "sensevoice"}:
+        has_sherpa = importlib.util.find_spec("sherpa_onnx") is not None
+        sherpa_model = discover_sherpa_model(config.provider.sherpa_model_dir)
+        if has_sherpa and sherpa_model:
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="ok",
+                    detail=f"sherpa-onnx ready with model {sherpa_model[0]}",
+                )
             )
-        )
-    elif whisper_path:
-        checks.append(
-            DiagnosticCheck(
-                name="local_stt",
-                status="fail" if needs_local_stt else "warn",
-                detail=f"{config.provider.whisper_bin} installed ({whisper_path}), but no ggml-*.bin model found",
-                hint=(
-                    "Download a whisper.cpp model to ~/.local/share/omadive/models/ggml-base.bin "
-                    "or set OMADIVE_WHISPER_MODEL."
-                ),
+        elif not has_sherpa:
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="fail",
+                    detail="stt_provider='sherpa-onnx' configured, but package 'sherpa_onnx' is not installed",
+                    hint="Install with `uv pip install sherpa-onnx` (or switch to `whisper-cli`).",
+                )
             )
-        )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="fail",
+                    detail="sherpa-onnx installed, but no SenseVoice model.onnx + tokens.txt found",
+                    hint="Place SenseVoice model files under ~/.local/share/omadive/models/ or set OMADIVE_SHERPA_MODEL.",
+                )
+            )
+    elif stt_pref == "faster-whisper":
+        has_fw = importlib.util.find_spec("faster_whisper") is not None
+        if has_fw:
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="ok",
+                    detail=f"faster-whisper ready (model={config.provider.faster_whisper_model}, compute={config.provider.faster_whisper_compute_type})",
+                )
+            )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="fail",
+                    detail="stt_provider='faster-whisper' configured, but package 'faster_whisper' is not installed",
+                    hint="Install with `uv pip install faster-whisper` (or switch to `whisper-cli`).",
+                )
+            )
     else:
-        checks.append(
-            DiagnosticCheck(
-                name="local_stt",
-                status="fail" if needs_local_stt else "warn",
-                detail=f"'{config.provider.whisper_bin}' not found on PATH",
-                hint="Install whisper.cpp (preinstalled on Omarchy) or use Gemini native audio.",
-            )
+        whisper_path = shutil.which(config.provider.whisper_bin)
+        whisper_model = discover_whisper_model(config.provider.whisper_model)
+        needs_local_stt = stt_pref in {"whisper-cli", "whisper-local"} or (
+            stt_pref == "auto" and config.provider.provider != "gemini"
         )
+        if whisper_path and whisper_model:
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="ok",
+                    detail=f"{config.provider.whisper_bin} ready with model {whisper_model}",
+                )
+            )
+        elif whisper_path:
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="fail" if needs_local_stt else "warn",
+                    detail=f"{config.provider.whisper_bin} installed ({whisper_path}), but no ggml-*.bin model found",
+                    hint=(
+                        "Download a whisper.cpp model to ~/.local/share/omadive/models/ggml-base.bin "
+                        "or set OMADIVE_WHISPER_MODEL."
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="fail" if needs_local_stt else "warn",
+                    detail=f"'{config.provider.whisper_bin}' not found on PATH",
+                    hint="Install whisper.cpp (preinstalled on Omarchy) or use Gemini native audio.",
+                )
+            )
+
+    # 3b. Neural VAD & offline wake word readiness
+    vad_parts: list[str] = []
+    vad_status: Literal["ok", "warn", "fail"] = "ok"
+    vad_hints: list[str] = []
+    if config.audio.vad_backend == "silero":
+        has_silero = importlib.util.find_spec("silero_vad") is not None and importlib.util.find_spec("torch") is not None
+        if has_silero:
+            vad_parts.append(f"VAD=silero (threshold={config.audio.vad_threshold})")
+        else:
+            vad_status = "fail"
+            vad_parts.append("VAD=silero missing optional deps (silero-vad + torch)")
+            vad_hints.append("Install with `uv pip install silero-vad torch` or set audio.vad_backend='rms'.")
+    else:
+        vad_parts.append("VAD=rms (built-in)")
+
+    if config.audio.wake_word_enabled:
+        has_oww = importlib.util.find_spec("openwakeword") is not None and importlib.util.find_spec("numpy") is not None
+        if has_oww:
+            vad_parts.append(f"wake-word=openWakeWord (threshold={config.audio.wake_word_threshold})")
+        else:
+            vad_status = "fail"
+            vad_parts.append("wake-word=enabled but missing optional deps (openwakeword + numpy)")
+            vad_hints.append("Install with `uv pip install openwakeword numpy` or set audio.wake_word_enabled=false.")
+    else:
+        vad_parts.append("wake-word=off")
+
+    checks.append(
+        DiagnosticCheck(
+            name="vad_and_wake_word",
+            status=vad_status,
+            detail=", ".join(vad_parts),
+            hint=" ".join(vad_hints),
+        )
+    )
 
     # 4. Wayland & desktop helper binaries
     helpers = ["wtype", "wl-copy", "wl-paste", "wpctl", "playerctl", "notify-send", "grim"]

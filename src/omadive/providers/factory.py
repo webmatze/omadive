@@ -12,7 +12,12 @@ from omadive.config import DEFAULT_PROVIDER_MODELS, OmadiveConfig
 from omadive.providers.anthropic import AnthropicProvider
 from omadive.providers.base import LLMProvider, STTProvider
 from omadive.providers.openai_compat import OpenAICompatibleProvider
-from omadive.providers.stt import OpenAIWhisperSTTProvider, WhisperCliSTTProvider
+from omadive.providers.stt import (
+    FasterWhisperSTTProvider,
+    OpenAIWhisperSTTProvider,
+    SherpaOnnxSTTProvider,
+    WhisperCliSTTProvider,
+)
 
 
 def _is_omarchy_model_running(info: dict[str, Any]) -> bool:
@@ -230,6 +235,24 @@ def create_stt_provider(
             threads=config.provider.whisper_threads,
             no_gpu=config.provider.whisper_no_gpu,
             timeout_seconds=config.provider.timeout_seconds,
+        )
+
+    if stt_name in {"sherpa-onnx", "sensevoice"}:
+        return SherpaOnnxSTTProvider(
+            model_dir=config.provider.sherpa_model_dir,
+            language=config.provider.whisper_language or config.language,
+            threads=config.provider.whisper_threads,
+            provider=config.provider.sherpa_provider,
+        )
+
+    if stt_name == "faster-whisper":
+        return FasterWhisperSTTProvider(
+            model=config.provider.faster_whisper_model,
+            device=config.provider.faster_whisper_device,
+            compute_type=config.provider.faster_whisper_compute_type,
+            language=config.provider.whisper_language or config.language,
+            initial_prompt=config.provider.whisper_prompt,
+            threads=config.provider.whisper_threads,
         )
 
     if stt_name == "openai-whisper":

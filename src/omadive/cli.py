@@ -537,7 +537,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_prov.add_argument("--model", default=None, help="Optional model name override")
     p_prov.add_argument(
         "--stt",
-        choices=["auto", "native", "whisper-cli", "whisper-local", "openai-whisper"],
+        choices=[
+            "auto",
+            "native",
+            "whisper-cli",
+            "whisper-local",
+            "sherpa-onnx",
+            "sensevoice",
+            "faster-whisper",
+            "openai-whisper",
+        ],
         default=None,
         help="Optional STT provider override",
     )

@@ -1,11 +1,17 @@
-"""Speech-to-Text providers: local whisper.cpp (`whisper-cli`) and OpenAI-compatible Whisper API."""
+"""Speech-to-Text providers: local whisper.cpp, sherpa-onnx (SenseVoice), faster-whisper, and OpenAI Whisper API."""
 
 from __future__ import annotations
 
+import array
+import asyncio
+import importlib
+import io
 import os
 import re
 import shutil
 import tempfile
+import threading
+import wave
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -17,10 +23,11 @@ from omadive.tools.registry import run_subprocess
 SubprocessFn = Callable[..., Awaitable[tuple[int, str, str]]]
 MultipartPostFn = Callable[..., Awaitable[dict[str, Any]]]
 
-# Common non-speech hallucination markers emitted by whisper.cpp on silence or background noise
+# Common non-speech hallucination markers emitted by whisper.cpp / SenseVoice on silence or background noise
 _WHISPER_NOISE_RE = re.compile(
     r"(\[(?:blank_audio|silence|music|noise|inaudible|laughter|applause)\]|"
-    r"\((?:blank audio|silence|music|noise|inaudible|laughter|applause)\)|[♪♫]+)",
+    r"\((?:blank audio|silence|music|noise|inaudible|laughter|applause)\)|"
+    r"<\|[^|>]+\|>|[♪♫]+)",
     re.IGNORECASE,
 )
 
@@ -215,3 +222,230 @@ class OpenAIWhisperSTTProvider(STTProvider):
             timeout=self.timeout_seconds,
         )
         return clean_whisper_transcript(str(data.get("text", "")))
+
+
+def _decode_wav_to_float32_mono(wav_bytes: bytes) -> tuple[list[float], int]:
+    """Decode WAV bytes (16-bit PCM) into normalized mono float samples in [-1.0, 1.0] using stdlib only."""
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        sample_rate = wf.getframerate()
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        raw_frames = wf.readframes(wf.getnframes())
+    if sampwidth != 2:
+        raise ValueError(f"Unsupported WAV sample width ({sampwidth * 8}-bit); expected 16-bit PCM.")
+    pcm = array.array("h")
+    pcm.frombytes(raw_frames[: len(raw_frames) - (len(raw_frames) % 2)])
+    if not pcm:
+        return [], sample_rate
+    if channels > 1:
+        mono: list[float] = []
+        for idx in range(0, len(pcm) - channels + 1, channels):
+            avg = sum(pcm[idx : idx + channels]) / channels
+            mono.append(avg / 32768.0)
+        return mono, sample_rate
+    return [s / 32768.0 for s in pcm], sample_rate
+
+
+def discover_sherpa_model(explicit_dir: str | None = None) -> tuple[Path, Path] | None:
+    """Locate a local sherpa-onnx SenseVoice model directory containing `(model_onnx, tokens_txt)`."""
+    candidates: list[Path] = []
+    if explicit_dir:
+        candidates.append(Path(explicit_dir).expanduser())
+    if env_dir := os.environ.get("OMADIVE_SHERPA_MODEL"):
+        candidates.append(Path(env_dir).expanduser())
+
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    search_roots = [
+        xdg_data / "omadive" / "models",
+        xdg_data / "sherpa-onnx",
+        Path("/usr/share/sherpa-onnx"),
+    ]
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        candidates.append(root)
+        try:
+            for sub in sorted(root.iterdir()):
+                if sub.is_dir() and any(tok in sub.name.lower() for tok in ("sense-voice", "sensevoice", "sherpa")):
+                    candidates.append(sub)
+        except OSError:
+            continue
+
+    for cand in candidates:
+        if cand.is_file() and cand.suffix == ".onnx":
+            tokens = cand.parent / "tokens.txt"
+            if tokens.is_file():
+                return cand, tokens
+            continue
+        if not cand.is_dir():
+            continue
+        tokens = cand / "tokens.txt"
+        if not tokens.is_file():
+            continue
+        for model_name in ("model.int8.onnx", "model.onnx"):
+            model_file = cand / model_name
+            if model_file.is_file():
+                return model_file, tokens
+        for model_file in sorted(cand.glob("*.onnx")):
+            if model_file.is_file():
+                return model_file, tokens
+    return None
+
+
+class SherpaOnnxSTTProvider(STTProvider):
+    """Ultra-low-latency (~20-40ms) local offline STT backed by sherpa-onnx (SenseVoice-Small int8)."""
+
+    name = "sherpa-onnx"
+
+    def __init__(
+        self,
+        *,
+        model_dir: str | None = None,
+        language: str | None = None,
+        threads: int = 4,
+        provider: str = "cpu",
+        recognizer_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self.explicit_model_dir = model_dir
+        self.default_language = language
+        self.threads = max(1, int(threads))
+        self.provider = (provider or "cpu").strip().lower()
+        self._recognizer_factory = recognizer_factory
+        self._recognizer: Any | None = None
+        self._lock = threading.Lock()
+
+    def _get_recognizer(self, language: str | None) -> Any:
+        if self._recognizer is not None:
+            return self._recognizer
+        if self._recognizer_factory is not None:
+            self._recognizer = self._recognizer_factory(language=language)
+            return self._recognizer
+
+        found = discover_sherpa_model(self.explicit_model_dir)
+        if found is None:
+            hint_dir = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "omadive" / "models"
+            raise RuntimeError(
+                "Local sherpa-onnx SenseVoice model not found. Download e.g. "
+                "`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17` (containing model.int8.onnx & tokens.txt) "
+                f"into {hint_dir}/ or set OMADIVE_SHERPA_MODEL=/path/to/model-dir."
+            )
+        model_path, tokens_path = found
+
+        try:
+            sherpa_onnx = importlib.import_module("sherpa_onnx")
+        except ImportError as exc:
+            raise RuntimeError(
+                "The 'sherpa-onnx' STT backend requires the optional `sherpa-onnx` package. "
+                "Install it with `uv pip install sherpa-onnx` (or `pip install 'omadive[local]'`)."
+            ) from exc
+
+        lang = (self.default_language or language or "auto").strip().lower()
+        if lang not in {"auto", "zh", "en", "yue", "ja", "ko"}:
+            # SenseVoice supports auto language detection (incl. German/English) best via "auto"
+            lang = "auto"
+
+        self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=str(model_path),
+            tokens=str(tokens_path),
+            num_threads=self.threads,
+            use_itn=True,
+            language=lang,
+            provider=self.provider,
+        )
+        return self._recognizer
+
+    def _transcribe_sync(self, audio_bytes: bytes, language: str | None) -> str:
+        samples, sample_rate = _decode_wav_to_float32_mono(audio_bytes)
+        if not samples:
+            return ""
+        with self._lock:
+            recognizer = self._get_recognizer(language)
+            stream = recognizer.create_stream()
+            stream.accept_waveform(sample_rate, samples)
+            recognizer.decode_stream(stream)
+            text = str(getattr(stream.result, "text", "") or "")
+        return clean_whisper_transcript(text)
+
+    async def transcribe(
+        self,
+        audio_bytes: bytes,
+        *,
+        mime_type: str = "audio/wav",
+        language: str | None = None,
+    ) -> str:
+        if not audio_bytes:
+            return ""
+        return await asyncio.to_thread(self._transcribe_sync, audio_bytes, language)
+
+
+class FasterWhisperSTTProvider(STTProvider):
+    """Low-latency local CTranslate2 Whisper STT provider backed by optional `faster-whisper`."""
+
+    name = "faster-whisper"
+
+    def __init__(
+        self,
+        *,
+        model: str = "small",
+        device: str = "auto",
+        compute_type: str = "int8",
+        language: str | None = None,
+        initial_prompt: str | None = None,
+        threads: int = 4,
+        model_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        self.model_name = (model or "small").strip()
+        self.device = (device or "auto").strip()
+        self.compute_type = (compute_type or "int8").strip()
+        self.default_language = language
+        self.initial_prompt = initial_prompt
+        self.threads = max(1, int(threads))
+        self._model_factory = model_factory
+        self._model: Any | None = None
+        self._lock = threading.Lock()
+
+    def _get_model(self) -> Any:
+        if self._model is not None:
+            return self._model
+        if self._model_factory is not None:
+            self._model = self._model_factory()
+            return self._model
+        try:
+            fw = importlib.import_module("faster_whisper")
+        except ImportError as exc:
+            raise RuntimeError(
+                "The 'faster-whisper' STT backend requires the optional `faster-whisper` package. "
+                "Install it with `uv pip install faster-whisper` (or `pip install 'omadive[local]'`)."
+            ) from exc
+
+        self._model = fw.WhisperModel(
+            self.model_name,
+            device=self.device,
+            compute_type=self.compute_type,
+            cpu_threads=self.threads,
+        )
+        return self._model
+
+    def _transcribe_sync(self, audio_bytes: bytes, language: str | None) -> str:
+        with self._lock:
+            model = self._get_model()
+            kwargs: dict[str, Any] = {"vad_filter": True}
+            lang = (self.default_language or language or "").strip()
+            if lang and lang.lower() != "auto":
+                kwargs["language"] = lang
+            if self.initial_prompt and self.initial_prompt.strip():
+                kwargs["initial_prompt"] = self.initial_prompt.strip()
+            segments, _info = model.transcribe(io.BytesIO(audio_bytes), **kwargs)
+            joined = " ".join(str(getattr(seg, "text", "") or "").strip() for seg in segments)
+        return clean_whisper_transcript(joined)
+
+    async def transcribe(
+        self,
+        audio_bytes: bytes,
+        *,
+        mime_type: str = "audio/wav",
+        language: str | None = None,
+    ) -> str:
+        if not audio_bytes:
+            return ""
+        return await asyncio.to_thread(self._transcribe_sync, audio_bytes, language)
