@@ -9,6 +9,7 @@ import shlex
 import shutil
 from typing import Any
 
+from omadive.tools.desktop_apps import lookup_desktop_app
 from omadive.tools.registry import ToolRegistry, ToolRisk, run_subprocess
 
 _SHELL_META_RE = re.compile(r"[;&|`$<>()\n\r]")
@@ -193,17 +194,19 @@ def _resolve_app_command(app: str) -> str:
     raw = app.strip()
     if not raw:
         raise ValueError("Application name or command must not be empty.")
+    if _SHELL_META_RE.search(raw):
+        raise ValueError(
+            "Refused to launch application containing shell metacharacters. "
+            "Pass a single application name (e.g. 'firefox', 'obsidian', 'terminal')."
+        )
     lower = raw.lower()
     if lower in APP_ALIASES:
         for candidate in APP_ALIASES[lower]:
             if shutil.which(candidate):
                 return candidate
         return APP_ALIASES[lower][0]
-    if _SHELL_META_RE.search(raw):
-        raise ValueError(
-            "Refused to launch application containing shell metacharacters. "
-            "Pass a single application name (e.g. 'firefox', 'obsidian', 'terminal')."
-        )
+    if desktop_cmd := lookup_desktop_app(raw, blocked_executables=_BLOCKED_APP_EXECUTABLES):
+        return desktop_cmd
     try:
         parts = shlex.split(raw)
     except ValueError as exc:

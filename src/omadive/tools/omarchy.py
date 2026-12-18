@@ -146,14 +146,40 @@ async def toggle_bar(state: str = "toggle") -> dict[str, Any]:
     return {"feature": "bar", "state": norm, "cli_arg": cli_arg, "output": output}
 
 
+async def _read_gaps_out_option() -> int | str | None:
+    try:
+        rc, stdout, _ = await run_subprocess(["hyprctl", "-j", "getoption", "general:gaps_out"], timeout=3.0)
+        if rc != 0 or not stdout.strip():
+            return None
+        parsed = json.loads(stdout)
+        if isinstance(parsed, dict):
+            if "custom" in parsed and parsed["custom"] is not None:
+                return str(parsed["custom"])
+            if "int" in parsed and parsed["int"] is not None:
+                return int(parsed["int"])
+    except Exception:
+        return None
+    return None
+
+
 async def toggle_window_gaps() -> dict[str, Any]:
     """Toggle Hyprland window gaps globally between zero gaps and default gaps."""
     output = await _run_omarchy(["hyprland", "window", "gaps", "toggle"])
-    return {
+    result: dict[str, Any] = {
         "feature": "window_gaps",
         "toggled": True,
         "output": output,
     }
+    gaps_out = await _read_gaps_out_option()
+    if gaps_out is not None:
+        result["gaps_out"] = gaps_out
+        if isinstance(gaps_out, int):
+            result["gaps_enabled"] = gaps_out > 0
+        else:
+            nums = [int(tok) for tok in str(gaps_out).split() if tok.lstrip("-").isdigit()]
+            if nums:
+                result["gaps_enabled"] = any(n > 0 for n in nums)
+    return result
 
 
 async def toggle_window_transparency() -> dict[str, Any]:

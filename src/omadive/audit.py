@@ -11,11 +11,48 @@ from typing import Any
 
 
 class AuditLogger:
-    """Append-only JSONL audit log recording every Omadive command and action outcome."""
+    """Append-only JSONL audit log with size-based rotation for Omadive command outcomes."""
 
-    def __init__(self, path: Path, *, enabled: bool = True) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        enabled: bool = True,
+        max_bytes: int = 5 * 1024 * 1024,
+        backup_count: int = 3,
+    ) -> None:
         self.path = path.expanduser()
         self.enabled = enabled
+        self.max_bytes = max(0, int(max_bytes))
+        self.backup_count = max(0, int(backup_count))
+
+    def _rotate_if_needed(self, incoming_bytes: int) -> None:
+        if self.max_bytes <= 0 or not self.path.exists():
+            return
+        try:
+            current_size = self.path.stat().st_size
+        except OSError:
+            return
+        if current_size == 0 or (current_size + incoming_bytes) <= self.max_bytes:
+            return
+
+        if self.backup_count <= 0:
+            # Truncate in place when backups are disabled
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+            return
+
+        for idx in range(self.backup_count, 0, -1):
+            src = self.path if idx == 1 else self.path.with_name(f"{self.path.name}.{idx - 1}")
+            dst = self.path.with_name(f"{self.path.name}.{idx}")
+            if src.exists():
+                try:
+                    os.replace(src, dst)
+                    os.chmod(dst, 0o600)
+                except OSError:
+                    pass
 
     def record(
         self,
@@ -63,9 +100,11 @@ class AuditLogger:
                     os.chmod(self.path.parent, 0o700)
                 except OSError:
                     pass
+            serialized = (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8")
+            self._rotate_if_needed(len(serialized))
             fd = os.open(str(self.path), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            with os.fdopen(fd, "ab") as fh:
+                fh.write(serialized)
             try:
                 os.chmod(self.path, 0o600)
             except OSError:

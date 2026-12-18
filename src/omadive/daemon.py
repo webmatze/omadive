@@ -41,6 +41,7 @@ class OmadiveDaemon:
         audio_stream_factory: AudioStreamFactory = stream_pipewire_utterances,
         ptt_recorder_factory: PTTRecorderFactory = PushToTalkRecorder,
         osd_runner: Callable[[str, str | None], Any] | None = None,
+        tts_runner: Callable[[str, str | None], Any] | None = None,
     ) -> None:
         self.config = config
         self._initial_provider_config = config.provider.model_copy(deep=True)
@@ -55,6 +56,7 @@ class OmadiveDaemon:
         self._audio_stream_factory = audio_stream_factory
         self._ptt_recorder_factory = ptt_recorder_factory
         self._osd_runner = osd_runner
+        self._tts_runner = tts_runner
 
         self.active: bool = False
         self.state: str = "off"
@@ -72,6 +74,8 @@ class OmadiveDaemon:
         self._confirm_future: asyncio.Future[bool] | None = None
         self._overlay_target: dict[str, Any] | None = None
         self._overlay_clear_task: asyncio.Task[None] | None = None
+        self._tts_proc: asyncio.subprocess.Process | None = None
+        self._tts_task: asyncio.Task[None] | None = None
         self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
         self._server: asyncio.AbstractServer | None = None
         self._stop_event = asyncio.Event()
@@ -91,6 +95,7 @@ class OmadiveDaemon:
             "model": self.config.provider.model,
             "stt_provider": self.config.provider.stt_provider,
             "safety_mode": self.config.safety.mode,
+            "speak_replies": self.config.safety.speak_replies,
             "pending_confirmation": self._pending_confirmation,
             "overlay_target": self._overlay_target,
             "last_reply": self.last_reply,
@@ -126,6 +131,84 @@ class OmadiveDaemon:
 
         with contextlib.suppress(RuntimeError):
             asyncio.create_task(_fire())
+
+    def _cancel_tts(self) -> None:
+        """Immediately stop any in-flight spoken TTS reply (barge-in / abort)."""
+        if self._tts_proc is not None and self._tts_proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                self._tts_proc.terminate()
+        if self._tts_task is not None and not self._tts_task.done():
+            self._tts_task.cancel()
+        self._tts_task = None
+
+    def _speak_reply(self, message: str) -> None:
+        """Speak a short reply non-blockingly via `omarchy voice say` when enabled."""
+        if not self.config.safety.speak_replies:
+            return
+        clean = " ".join(message.strip().split())
+        if not clean or clean.startswith("[dry-run]") or clean.startswith("[preview]"):
+            return
+        clean = clean[:240]
+        self._cancel_tts()
+        voice = self.config.safety.tts_voice
+        if self._tts_runner is not None:
+            with contextlib.suppress(Exception):
+                self._tts_runner(clean, voice)
+            return
+
+        omarchy_bin = shutil.which("omarchy")
+        if not omarchy_bin:
+            return
+        cmd = [omarchy_bin, "voice", "say"]
+        if voice:
+            cmd.extend(["--voice", voice])
+        cmd.append(clean)
+
+        async def _run_tts() -> None:
+            proc: asyncio.subprocess.Process | None = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                self._tts_proc = proc
+                await asyncio.wait_for(proc.wait(), timeout=30.0)
+            except (asyncio.CancelledError, TimeoutError):
+                if proc is not None and proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.terminate()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except (TimeoutError, asyncio.CancelledError):
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            proc.kill()
+                        with contextlib.suppress(Exception):
+                            await proc.wait()
+            except Exception:
+                pass
+            finally:
+                if self._tts_proc is proc:
+                    self._tts_proc = None
+
+        with contextlib.suppress(RuntimeError):
+            self._tts_task = asyncio.create_task(_run_tts(), name="omadive-tts")
+
+    def set_tts(self, enabled: bool | None = None, *, voice: str | None = None) -> dict[str, Any]:
+        """Enable, disable, or toggle spoken TTS replies live."""
+        if enabled is None:
+            self.config.safety.speak_replies = not self.config.safety.speak_replies
+        else:
+            self.config.safety.speak_replies = bool(enabled)
+        if voice is not None:
+            self.config.safety.tts_voice = voice.strip() or None
+        if not self.config.safety.speak_replies:
+            self._cancel_tts()
+        label = "Spoken replies ON" if self.config.safety.speak_replies else "Spoken replies OFF"
+        self._set_state(self.state, detail=label)
+        self._notify_osd(f"Omadive: {label}")
+        return self.snapshot()
 
     def _set_state(
         self,
@@ -349,6 +432,8 @@ class OmadiveDaemon:
         self._pending_confirmation = None
         self._confirm_future = None
 
+        self._cancel_tts()
+
         if self._active_run_task and not self._active_run_task.done():
             self._active_run_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -386,6 +471,7 @@ class OmadiveDaemon:
     async def stop_listening(self) -> dict[str, Any]:
         self.active = False
         self._ptt_forced = False
+        self._cancel_tts()
 
         if self._confirm_future is not None and not self._confirm_future.done():
             self._confirm_future.cancel()
@@ -460,6 +546,7 @@ class OmadiveDaemon:
             self._set_state("error", detail=str(exc), last_error=str(exc))
             return {"ok": False, "error": str(exc), "status": self.snapshot()}
 
+        self._cancel_tts()
         self._ptt_recorder = recorder
         self._ptt_forced = force and not self.active
         self._set_state("recording", detail="Recording (Push-to-Talk)...")
@@ -545,6 +632,8 @@ class OmadiveDaemon:
                     last_error="",
                 )
                 self._notify_osd(reply_text)
+                if result.reply:
+                    self._speak_reply(result.reply)
         else:
             self._set_state(
                 next_state if self.active else "error",
@@ -598,6 +687,7 @@ class OmadiveDaemon:
             )
             if result.reply and not result.noop:
                 self._notify_osd(result.reply)
+                self._speak_reply(result.reply)
         else:
             self._set_state(
                 "error" if not self.active else prev_state,
@@ -660,6 +750,8 @@ class OmadiveDaemon:
                                 last_error="",
                             )
                             self._notify_osd(reply_text)
+                            if result.reply:
+                                self._speak_reply(result.reply)
                     else:
                         self._set_state(
                             "listening",
@@ -720,6 +812,11 @@ class OmadiveDaemon:
                     await self._write_json(writer, {"ok": True, "status": snap})
                 except ValueError as exc:
                     await self._write_json(writer, {"ok": False, "error": str(exc)})
+            elif cmd == "set_tts":
+                raw_enabled = req.get("enabled")
+                enabled_val = None if raw_enabled is None else bool(raw_enabled)
+                snap = self.set_tts(enabled_val, voice=req.get("voice"))
+                await self._write_json(writer, {"ok": True, "status": snap})
             elif cmd == "set_provider":
                 try:
                     snap = await self.set_provider(
@@ -782,6 +879,7 @@ class OmadiveDaemon:
 
     async def close(self) -> None:
         self._stop_event.set()
+        self._cancel_tts()
         set_overlay_callback(None)
         if self._overlay_clear_task and not self._overlay_clear_task.done():
             self._overlay_clear_task.cancel()
