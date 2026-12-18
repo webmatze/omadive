@@ -13,6 +13,7 @@ from typing import Any, Literal
 from omadive.config import OmadiveConfig
 from omadive.providers.factory import discover_omarchy_model_endpoint
 from omadive.providers.stt import discover_whisper_model
+from omadive.wayland_pointer import probe_virtual_pointer_support
 
 
 @dataclass(slots=True)
@@ -173,7 +174,51 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
             )
         )
 
-    # 5. Omarchy CLI, plugin, and local models
+    # 5. Wayland virtual pointer (zwlr_virtual_pointer_v1) & AT-SPI accessibility
+    vp_ok, vp_detail = probe_virtual_pointer_support()
+    if vp_ok:
+        checks.append(DiagnosticCheck(name="wayland_pointer", status="ok", detail=vp_detail))
+    elif ydotool := shutil.which("ydotool"):
+        checks.append(
+            DiagnosticCheck(
+                name="wayland_pointer",
+                status="warn",
+                detail=f"{vp_detail}; ydotool fallback present ({ydotool})",
+                hint="Run inside Hyprland for native zwlr_virtual_pointer_v1 support.",
+            )
+        )
+    else:
+        checks.append(
+            DiagnosticCheck(
+                name="wayland_pointer",
+                status="warn",
+                detail=vp_detail,
+                hint="Native pointer control requires Hyprland/wlroots Wayland session (or ydotool fallback).",
+            )
+        )
+
+    sys_py = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else shutil.which("python3")
+    if sys_py:
+        rc, _, _ = _run_quick([sys_py, "-c", "import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi"])
+        if rc == 0:
+            checks.append(
+                DiagnosticCheck(
+                    name="at_spi",
+                    status="ok",
+                    detail="AT-SPI 2.0 accessibility bindings available",
+                )
+            )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    name="at_spi",
+                    status="warn",
+                    detail="AT-SPI 2.0 Python GI bindings not available (grim vision fallback still works)",
+                    hint="Install at-spi2-core and python-gobject for semantic UI tree perception.",
+                )
+            )
+
+    # 6. Omarchy CLI, plugin, and local models
     omarchy_bin = shutil.which("omarchy")
     if omarchy_bin:
         xdg = os.environ.get("XDG_CONFIG_HOME")

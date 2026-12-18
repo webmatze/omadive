@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import uuid
 from collections.abc import Awaitable, Callable
@@ -27,13 +28,29 @@ def tool_specs_to_anthropic_tools(specs: list[ToolSpec]) -> list[dict[str, Any]]
 
 
 def messages_to_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
-    """Convert provider-neutral Messages to Anthropic Messages API message list."""
+    """Convert provider-neutral Messages to Anthropic Messages API message list (with native vision)."""
     out: list[dict[str, Any]] = []
     for msg in messages:
         if msg.role == "user":
-            out.append({"role": "user", "content": msg.text or ""})
+            if msg.image_bytes:
+                blocks: list[dict[str, Any]] = []
+                if msg.text:
+                    blocks.append({"type": "text", "text": msg.text})
+                blocks.append(
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": msg.image_mime_type,
+                            "data": base64.b64encode(msg.image_bytes).decode("ascii"),
+                        },
+                    }
+                )
+                out.append({"role": "user", "content": blocks})
+            else:
+                out.append({"role": "user", "content": msg.text or ""})
         elif msg.role == "assistant":
-            blocks: list[dict[str, Any]] = []
+            blocks = []
             if msg.text:
                 blocks.append({"type": "text", "text": msg.text})
             for tc in msg.tool_calls:
@@ -47,14 +64,29 @@ def messages_to_anthropic_messages(messages: list[Message]) -> list[dict[str, An
                 )
             out.append({"role": "assistant", "content": blocks or [{"type": "text", "text": ""}]})
         elif msg.role == "tool":
-            blocks = [
-                {
-                    "type": "tool_result",
-                    "tool_use_id": tr.call_id,
-                    "content": json.dumps(tr.payload, ensure_ascii=False),
-                }
-                for tr in msg.tool_responses
-            ]
+            blocks = []
+            for tr in msg.tool_responses:
+                if tr.image_bytes:
+                    tr_content: Any = [
+                        {"type": "text", "text": json.dumps(tr.payload, ensure_ascii=False)},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": tr.image_mime_type,
+                                "data": base64.b64encode(tr.image_bytes).decode("ascii"),
+                            },
+                        },
+                    ]
+                else:
+                    tr_content = json.dumps(tr.payload, ensure_ascii=False)
+                blocks.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": tr.call_id,
+                        "content": tr_content,
+                    }
+                )
             out.append({"role": "user", "content": blocks})
     return out
 

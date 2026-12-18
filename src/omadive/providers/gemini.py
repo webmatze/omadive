@@ -41,6 +41,13 @@ def messages_to_gemini_contents(messages: list[Message]) -> list[types.Content]:
                         mime_type=msg.audio_mime_type,
                     )
                 )
+            if msg.image_bytes:
+                parts.append(
+                    types.Part.from_bytes(
+                        data=msg.image_bytes,
+                        mime_type=msg.image_mime_type,
+                    )
+                )
             if msg.text:
                 parts.append(types.Part.from_text(text=msg.text))
             contents.append(types.Content(role="user", parts=parts))
@@ -52,12 +59,31 @@ def messages_to_gemini_contents(messages: list[Message]) -> list[types.Content]:
             contents.append(types.Content(role="model", parts=parts))
         elif msg.role == "tool":
             for tr in msg.tool_responses:
-                parts.append(
-                    types.Part.from_function_response(
-                        name=tr.name,
-                        response=tr.payload,
+                if tr.image_bytes:
+                    # Use Gemini's native multimodal FunctionResponse.parts blob
+                    parts.append(
+                        types.Part(
+                            function_response=types.FunctionResponse(
+                                name=tr.name,
+                                response=tr.payload,
+                                parts=[
+                                    types.FunctionResponsePart(
+                                        inline_data=types.FunctionResponseBlob(
+                                            mime_type=tr.image_mime_type,
+                                            data=tr.image_bytes,
+                                        )
+                                    )
+                                ],
+                            )
+                        )
                     )
-                )
+                else:
+                    parts.append(
+                        types.Part.from_function_response(
+                            name=tr.name,
+                            response=tr.payload,
+                        )
+                    )
             contents.append(types.Content(role="user", parts=parts))
     return contents
 

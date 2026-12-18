@@ -239,8 +239,11 @@ notify_on_action = false
 ### Useful CLI Commands
 
 ```bash
-# Inspect all 37 registered tools (Hyprland, Wayland, System, and Omarchy-native)
+# Inspect all 45 registered tools (Hyprland, Wayland, Vision, Pointer, System, and Omarchy-native)
 omadive tools
+
+# Preview where Omadive would click on the click-through overlay without actually clicking
+omadive --show run --daemon "Click the search bar"
 
 # Verify Hyprland, PipeWire, whisper-cli, Omarchy, and provider readiness
 omadive doctor
@@ -317,10 +320,12 @@ systemctl --user enable --now omadive.service
 - [x] **Hardware-gated local confirmation** for destructive actions (click Omarchy bar icon or `omadive confirm`/`reject`), loop circuit-breakers, `omadive abort`, structured JSONL audit log (`omadive history`), and `omadive doctor`
 - [x] Short-term cross-app session memory for natural follow-up commands & native `omarchy osd` feedback
 
-### Phase 2B — Computer Use: Screen Vision & Wayland Mouse Control *(🔜 Up Next)*
-- [ ] Semantic screen perception: Linux **AT-SPI Accessibility Tree** + window-scoped `grim` screenshots with normalized `0–1000` coordinates
-- [ ] Native Wayland mouse control (click, double-click, right-click, drag, scroll via `zwlr_virtual_pointer_v1` / `ydotool`) with instant physical takeover
-- [ ] Click-through Quickshell Layer-Shell target overlay (`--show` / visual click preview)
+### Phase 2B — Computer Use: Eyes & Hands on Wayland *(✅ Shipped)*
+- [x] **Semantic Screen Perception ("Semantic-First, Pixels-Second"):** Linux AT-SPI 2.0 accessibility tree (`get_ui_elements`) + privacy-first window-scoped `grim` screenshots (`capture_screen`) with normalized `0–1000` coordinates and HiDPI/multi-monitor scaling
+- [x] **Multimodal Vision Across All Providers & MCP:** Gemini, OpenAI, OpenRouter, Anthropic, Ollama/Omarchy VLMs, and MCP `ImageContent`
+- [x] **Zero-Dependency Native Wayland Pointer Control:** Pure-Python `zwlr_virtual_pointer_v1` client (no root, no `uinput`, no `ydotool` required; `ydotool` fallback supported) for `move_mouse`, `click_at`, `drag_mouse`, and `scroll_at`
+- [x] **Instant Physical Takeover Guard:** Automatically releases held buttons and aborts automated drags if you move your physical mouse
+- [x] **Click-Through Quickshell Target Overlay (`wlr-layer-shell`):** Live reticle & bounding-box highlights, `--show` visual preview mode, and optional `safety.confirm_pointer` click confirmation
 
 ### Phase 3 — Real-Time Streaming & Pluggable Vision Motors *(🗺️ Planned)*
 - [ ] **Real-Time Bidirectional Voice:** Gemini Live API & OpenAI Realtime API with instant barge-in interruption + optional `omarchy voice say` TTS

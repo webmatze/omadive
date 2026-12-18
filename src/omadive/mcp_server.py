@@ -7,6 +7,7 @@ Supports both:
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import time
@@ -108,6 +109,8 @@ def create_mcp_server(
     ) -> types.CallToolResult:
         started = time.monotonic()
         args = dict(params.arguments or {})
+        res_image_bytes: bytes | None = None
+        res_image_mime = "image/jpeg"
         if params.name in blocked_set and not dry_run:
             payload: dict[str, Any] = {
                 "ok": False,
@@ -129,6 +132,8 @@ def create_mcp_server(
             payload = res.to_dict()
             res_ok = res.ok
             res_error = res.error
+            res_image_bytes = res.image_bytes
+            res_image_mime = res.image_mime_type
         if audit_logger is not None:
             safe_args = _redact_audit_args(params.name, args)
             audit_logger.record(
@@ -141,13 +146,22 @@ def create_mcp_server(
                 error=res_error,
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
-        return types.CallToolResult(
-            content=[
-                types.TextContent(
-                    type="text",
-                    text=json.dumps(payload, ensure_ascii=False, indent=2),
+        content_items: list[Any] = [
+            types.TextContent(
+                type="text",
+                text=json.dumps(payload, ensure_ascii=False, indent=2),
+            )
+        ]
+        if res_image_bytes:
+            content_items.append(
+                types.ImageContent(
+                    type="image",
+                    data=base64.b64encode(res_image_bytes).decode("ascii"),
+                    mimeType=res_image_mime,
                 )
-            ],
+            )
+        return types.CallToolResult(
+            content=content_items,
             structured_content=payload,
             is_error=not res_ok,
         )
