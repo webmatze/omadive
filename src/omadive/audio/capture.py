@@ -11,7 +11,7 @@ import wave
 from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from omadive.config import AudioConfig
 
@@ -43,16 +43,25 @@ def pcm_to_wav(pcm_bytes: bytes, *, sample_rate: int = 16000, channels: int = 1)
 class AudioEvent:
     """Event emitted by the speech segmenter / audio capture stream."""
 
-    kind: Literal["speech_start", "utterance"]
+    kind: Literal["wake_word", "wake_timeout", "speech_start", "utterance"]
     wav_bytes: bytes = b""
     duration_ms: int = 0
+    wake_word: str = ""
 
 
 class SpeechSegmenter:
-    """Adaptive energy-based speech detector with pre-roll and silence endpointing."""
+    """Adaptive RMS or neural (Silero) speech detector with pre-roll, silence endpointing, and optional wake word."""
 
-    def __init__(self, config: AudioConfig) -> None:
+    def __init__(
+        self,
+        config: AudioConfig,
+        *,
+        speech_detector: Any | None = None,
+        wake_detector: Any | None = None,
+    ) -> None:
         self.config = config
+        self._speech_detector = speech_detector
+        self._wake_detector = wake_detector
         self.frame_bytes = int(config.sample_rate * config.channels * 2 * (config.frame_ms / 1000.0))
         pre_roll_frames = max(1, int(config.pre_roll_ms / config.frame_ms))
         self._pre_roll: deque[bytes] = deque(maxlen=pre_roll_frames)
@@ -65,6 +74,7 @@ class SpeechSegmenter:
         self._speech_frames: list[bytes] = []
         self._active_speech_count: int = 0
         self._trailing_silence: int = 0
+        self._wake_window_open: bool = False
 
     def reset(self) -> None:
         self._pre_roll.clear()
@@ -72,6 +82,11 @@ class SpeechSegmenter:
         self._speech_frames.clear()
         self._active_speech_count = 0
         self._trailing_silence = 0
+        self._wake_window_open = False
+        if self._speech_detector is not None and hasattr(self._speech_detector, "reset"):
+            self._speech_detector.reset()
+        if self._wake_detector is not None and hasattr(self._wake_detector, "reset"):
+            self._wake_detector.reset()
 
     @property
     def dynamic_threshold(self) -> float:
@@ -86,28 +101,64 @@ class SpeechSegmenter:
         )
 
     def feed(self, pcm_frame: bytes) -> list[AudioEvent]:
-        """Feed one PCM frame and return any speech_start / utterance events triggered."""
+        """Feed one PCM frame and return any wake_word / speech_start / utterance events triggered."""
         events: list[AudioEvent] = []
-        rms = frame_rms(pcm_frame)
 
-        if not self._in_speech:
-            is_speech = rms >= self.dynamic_threshold
-            if is_speech:
-                self._pre_roll.append(pcm_frame)
-                self._in_speech = True
-                self._speech_frames = list(self._pre_roll)
-                self._active_speech_count = 1
-                self._trailing_silence = 0
-                events.append(AudioEvent(kind="speech_start"))
+        # Optional local wake-word gate: discard all audio locally until the wake phrase fires
+        if self._wake_detector is not None and not self._in_speech and not self._wake_detector.is_awake:
+            if self._wake_window_open:
+                self._wake_window_open = False
+                events.append(AudioEvent(kind="wake_timeout"))
+            hit = self._wake_detector.feed(pcm_frame)
+            if hit is None:
+                if self._speech_detector is None:
+                    rms = frame_rms(pcm_frame)
+                    # Only track quiet ambient noise (never let nearby speech inflate the noise floor)
+                    if rms < self.dynamic_threshold:
+                        self._noise_floor = (0.95 * self._noise_floor) + (0.05 * rms)
                 return events
-
-            # Smoothly track background noise floor only during non-speech frames.
-            self._noise_floor = (0.95 * self._noise_floor) + (0.05 * rms)
-            self._pre_roll.append(pcm_frame)
+            self._pre_roll.clear()
+            self._noise_floor = min(self._noise_floor, float(self.config.speech_threshold) * 0.5)
+            self._wake_window_open = True
+            events.append(AudioEvent(kind="wake_word", wake_word=hit.word))
             return events
 
-        # Currently inside a speech segment (use lower hysteresis threshold to avoid mid-sentence cutoffs)
-        is_continuing = rms >= self.continue_threshold
+        if self._speech_detector is not None:
+            if not self._in_speech:
+                is_speech = bool(self._speech_detector.feed(pcm_frame, in_speech=False))
+                if is_speech:
+                    self._pre_roll.append(pcm_frame)
+                    self._in_speech = True
+                    self._speech_frames = list(self._pre_roll)
+                    self._active_speech_count = 1
+                    self._trailing_silence = 0
+                    events.append(AudioEvent(kind="speech_start"))
+                    return events
+                self._pre_roll.append(pcm_frame)
+                return events
+            is_continuing = bool(self._speech_detector.feed(pcm_frame, in_speech=True))
+        else:
+            rms = frame_rms(pcm_frame)
+
+            if not self._in_speech:
+                is_speech = rms >= self.dynamic_threshold
+                if is_speech:
+                    self._pre_roll.append(pcm_frame)
+                    self._in_speech = True
+                    self._speech_frames = list(self._pre_roll)
+                    self._active_speech_count = 1
+                    self._trailing_silence = 0
+                    events.append(AudioEvent(kind="speech_start"))
+                    return events
+
+                # Smoothly track background noise floor only during non-speech frames.
+                self._noise_floor = (0.95 * self._noise_floor) + (0.05 * rms)
+                self._pre_roll.append(pcm_frame)
+                return events
+
+            # Currently inside a speech segment (use lower hysteresis threshold to avoid mid-sentence cutoffs)
+            is_continuing = rms >= self.continue_threshold
+
         self._speech_frames.append(pcm_frame)
         if is_continuing:
             self._active_speech_count += 1
@@ -139,9 +190,16 @@ class SpeechSegmenter:
         self._active_speech_count = 0
         self._trailing_silence = 0
         self._pre_roll.clear()
+        if self._speech_detector is not None and hasattr(self._speech_detector, "reset"):
+            self._speech_detector.reset()
 
         if speech_count < self._min_speech_frames:
+            # Too-short blip (e.g. wake-phrase tail or key click): keep the wake gate open for the real command!
             return None
+
+        if self._wake_detector is not None and hasattr(self._wake_detector, "disarm"):
+            self._wake_detector.disarm()
+            self._wake_window_open = False
 
         pcm = b"".join(frames)
         wav = pcm_to_wav(
@@ -235,7 +293,17 @@ async def stream_pipewire_pcm(
 
 async def stream_pipewire_utterances(config: AudioConfig) -> AsyncIterator[AudioEvent]:
     """Capture live audio from PipeWire (`pw-record --raw` or `parec --raw`) and yield speech events."""
-    segmenter = SpeechSegmenter(config)
+    from omadive.audio.vad import create_speech_detector, create_wake_word_detector
+
+    # Load optional neural VAD / wake-word models off the event loop so daemon IPC stays responsive
+    speech_detector = await asyncio.to_thread(create_speech_detector, config)
+    wake_detector = await asyncio.to_thread(create_wake_word_detector, config)
+    use_thread_feed = speech_detector is not None or wake_detector is not None
+    segmenter = SpeechSegmenter(
+        config,
+        speech_detector=speech_detector,
+        wake_detector=wake_detector,
+    )
     cmd = build_capture_command(config)
 
     try:
@@ -254,7 +322,12 @@ async def stream_pipewire_utterances(config: AudioConfig) -> AsyncIterator[Audio
     try:
         while True:
             chunk = await proc.stdout.readexactly(segmenter.frame_bytes)
-            for event in segmenter.feed(chunk):
+            events = (
+                await asyncio.to_thread(segmenter.feed, chunk)
+                if use_thread_feed
+                else segmenter.feed(chunk)
+            )
+            for event in events:
                 yield event
     except asyncio.IncompleteReadError:
         trailing = segmenter.flush()

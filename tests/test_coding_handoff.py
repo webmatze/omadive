@@ -295,7 +295,7 @@ async def test_run_subprocess_timeout_kills_entire_process_group(tmp_path: Path)
             if stat.is_file() and " Z " in stat.read_text(encoding="utf-8", errors="replace"):
                 gone = True
                 break
-        except ProcessLookupError:
+        except (ProcessLookupError, FileNotFoundError):
             gone = True
             break
         await asyncio.sleep(0.05)
