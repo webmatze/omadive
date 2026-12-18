@@ -321,7 +321,7 @@ def test_all_registered_tools_have_valid_cross_provider_schemas() -> None:
         assert spec.name and spec.description.strip()
         assert spec.parameters.get("type") == "object"
         assert "properties" in spec.parameters
-        assert spec.category in {"hyprland", "input", "system", "omarchy", "vision", "pointer"}
+        assert spec.category in {"hyprland", "input", "system", "omarchy", "vision", "pointer", "coding"}
 
     # Every provider schema converter must accept the full 45-tool registry cleanly
     gem_tools = tool_specs_to_gemini_tools(specs)

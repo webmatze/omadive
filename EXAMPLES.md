@@ -129,7 +129,22 @@ Omadive understands natural phrasing in **English, German, and other languages**
 
 ---
 
-## 9. Querying Desktop State
+## 9. Coding-Agent Handoff (Developer Workflows)
+
+Instead of trying to edit code with mouse clicks, Omadive can hand off engineering tasks directly to your local coding agent (`omarchy agent`, **Claude Code**, **Codex**, **OpenCode**, **Gemini CLI**, or **Antigravity**) in the currently active Hyprland terminal's git repository.
+
+| Voice Command | Action |
+|---|---|
+| *"Hand off to my coding agent: fix the failing unit tests."* | Detects the active project directory and launches `omarchy agent prompt` (or your configured agent) after local confirmation (`handoff_coding_task`) |
+| *"Ask Claude Code to refactor the config loader."* | Launches Claude Code interactively in the active project directory (`agent: "claude"`) |
+| *"Have Codex review the uncommitted git diff and summarize it."* | Runs `codex exec` in print mode and returns a concise summary (`agent: "codex"`, `mode: "print"`) |
+| *"Ask OpenCode to add type annotations to parser.py."* | Delegates the task to OpenCode in the detected project root (`agent: "opencode"`) |
+
+*(Safety note: `handoff_coding_task` requires local confirmation in `standard` mode by default — click the Omarchy bar icon or run `omadive confirm` to approve.)*
+
+---
+
+## 10. Querying Desktop State
 
 | Voice Command | Action |
 |---|---|
@@ -140,7 +155,7 @@ Omadive understands natural phrasing in **English, German, and other languages**
 
 ---
 
-## 10. Multi-Step Chained Commands
+## 11. Multi-Step Chained Commands
 
 Omadive can chain multiple tool calls from a single spoken sentence:
 
@@ -156,4 +171,4 @@ Omadive can chain multiple tool calls from a single spoken sentence:
 
 - **Speak naturally while holding Push-to-Talk:** Hold `F9` (or `ALT + SPACE`), speak your command, and release right after finishing.
 - **Dry-run from the CLI:** Run `omadive --dry-run run "<command>"` to inspect which tools Omadive would invoke without modifying your desktop.
-- **Instant cancel:** **Right-click** the microphone icon in the Omarchy bar (or run `omadive cancel`) to stop any active recording or action immediately.
+- **Quick settings & instant stop:** **Right-click** the Omadive icon in the Omarchy bar to open Quick Settings (mode, provider, TTS, history, Approve/Reject), or **middle-click** (or run `omadive abort` / `omadive cancel`) to stop immediately.

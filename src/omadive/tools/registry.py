@@ -65,6 +65,7 @@ async def run_subprocess(
     input_bytes: bytes | None = None,
     timeout: float = 10.0,
     capture_output: bool = True,
+    cwd: str | None = None,
 ) -> tuple[int, str, str]:
     """Run an external command asynchronously and return (returncode, stdout, stderr).
 
@@ -77,6 +78,7 @@ async def run_subprocess(
             stdin=asyncio.subprocess.PIPE if input_bytes is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE if capture_output else asyncio.subprocess.DEVNULL,
+            cwd=cwd,
         )
     except FileNotFoundError:
         return 127, "", f"Command not found: {cmd[0]}"

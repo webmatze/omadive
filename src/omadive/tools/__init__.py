@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from omadive.tools.coding import register_coding_tools
 from omadive.tools.hyprland import register_hyprland_tools
 from omadive.tools.input import register_input_tools
 from omadive.tools.omarchy import register_omarchy_tools
@@ -12,7 +13,7 @@ from omadive.tools.vision import register_vision_tools
 
 
 def create_default_registry() -> ToolRegistry:
-    """Create a ToolRegistry populated with all Hyprland, Wayland, vision, pointer, system, and Omarchy tools."""
+    """Create a ToolRegistry populated with all Hyprland, Wayland, vision, pointer, coding, system, and Omarchy tools."""
     registry = ToolRegistry()
     register_hyprland_tools(registry)
     register_input_tools(registry)
@@ -20,6 +21,7 @@ def create_default_registry() -> ToolRegistry:
     register_omarchy_tools(registry)
     register_vision_tools(registry)
     register_pointer_tools(registry)
+    register_coding_tools(registry)
     return registry
 
 

@@ -16,6 +16,7 @@ from omadive.audit import AuditLogger
 from omadive.config import OmadiveConfig
 from omadive.fast_path import FastPathMatch, FastPathRouter
 from omadive.providers.base import LLMProvider, Message, STTProvider, ToolResponse
+from omadive.tools.coding import set_default_coding_agent
 from omadive.tools.pointer import is_preview_only_mode, resolve_target_coordinates
 from omadive.tools.registry import ToolRegistry, ToolResult, ToolRisk
 
@@ -115,13 +116,15 @@ def build_system_prompt(language: str = "en") -> str:
         "follow 'Semantic-First, Pixels-Second': call `get_ui_elements` (AT-SPI) first; if elements aren't exposed or "
         "visual context is needed, call `capture_screen(scope='active_window')` (privacy-first). Then use `click_at`, "
         "`move_mouse`, `drag_mouse`, or `scroll_at` with matching `coord_space` and normalized 0-1000 coordinates.\n"
-        "3. Each user turn includes a live JSON snapshot of open windows, the active window, workspaces, and monitors, "
+        "3. For software engineering, code editing, debugging, git, or repository tasks, prefer `handoff_coding_task` "
+        "to delegate cleanly to the user's local coding agent CLI instead of clicking inside an editor.\n"
+        "4. Each user turn includes a live JSON snapshot of open windows, the active window, workspaces, and monitors, "
         "and may include recent session history. Use addresses/workspace IDs from that snapshot directly.\n"
-        "4. You may chain multiple tool calls when a single user request requires several steps.\n"
-        "5. If the audio contains only background noise, silence, coughs, or speech clearly not addressed as a command, "
+        "5. You may chain multiple tool calls when a single user request requires several steps.\n"
+        "6. If the audio contains only background noise, silence, coughs, or speech clearly not addressed as a command, "
         "do NOT invoke any tool and reply with the exact token: NOOP\n"
-        "6. If a tool reports that confirmation was denied, timed out, or physical mouse takeover occurred, respect it and do not retry.\n"
-        "7. After executing tools, reply in one concise sentence confirming what you did (or clearly explain why an action failed)."
+        "7. If a tool reports that confirmation was denied, timed out, or physical mouse takeover occurred, respect it and do not retry.\n"
+        "8. After executing tools, reply in one concise sentence confirming what you did (or clearly explain why an action failed)."
     )
 
 
@@ -156,6 +159,7 @@ class DesktopAgent:
             backup_count=config.safety.audit_backup_count,
         )
         self.fast_path = FastPathRouter(config.fast_path)
+        set_default_coding_agent(config.safety.coding_agent)
         for idx, macro in enumerate(config.fast_path.macros):
             for act in macro.actions:
                 if act.tool and self.registry.get(act.tool) is None:

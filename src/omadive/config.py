@@ -137,6 +137,7 @@ class SafetyConfig(BaseModel):
     audit_log_path: Path = Field(default_factory=default_audit_log_path)
     audit_max_bytes: int = 5 * 1024 * 1024
     audit_backup_count: int = 3
+    coding_agent: Literal["auto", "omarchy", "claude", "codex", "opencode", "gemini", "agy"] = "auto"
 
 
 class MemoryConfig(BaseModel):
@@ -299,6 +300,8 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.safety.audit_log = _parse_bool_env(env_audit)
     if env_audit_max := os.environ.get("OMADIVE_AUDIT_MAX_BYTES"):
         cfg.safety.audit_max_bytes = max(0, int(env_audit_max.strip()))
+    if env_coding_agent := os.environ.get("OMADIVE_CODING_AGENT"):
+        cfg.safety.coding_agent = env_coding_agent.strip().lower()  # type: ignore[assignment]
     if env_mem := os.environ.get("OMADIVE_MEMORY_TURNS"):
         cfg.memory.max_turns = max(0, int(env_mem.strip()))
     if env_fp := os.environ.get("OMADIVE_FAST_PATH"):

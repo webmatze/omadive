@@ -246,6 +246,7 @@ speak_replies = false   # Optional spoken confirmations via `omarchy voice say`
 # tts_voice = "woman"   # Optional Omarchy voice name (`omarchy voice voice --list`)
 audit_max_bytes = 5242880
 audit_backup_count = 3
+coding_agent = "auto"   # "auto" | "omarchy" | "claude" | "codex" | "opencode" | "gemini" | "agy"
 
 [fast_path]
 enabled = true          # <30ms local pre-router (0 LLM tokens for common commands)
@@ -382,8 +383,9 @@ systemctl --user enable --now omadive.service
 - [x] **Quickshell Quick-Settings Popup & Optional `omarchy voice say` TTS** ([#11](https://github.com/webmatze/omadive/issues/11))
 - [x] **XDG `.desktop` App Allowlist, OpenAI Reasoning Models & Audit Log Rotation** ([#12](https://github.com/webmatze/omadive/issues/12))
 - [x] **Real-Time Bidirectional Voice:** Gemini Live API & OpenAI Realtime API with instant barge-in (`omadive mode live`) ([#4](https://github.com/webmatze/omadive/issues/4))
+- [x] **Coding-Agent Handoff Tool:** Guarded `handoff_coding_task` with active Hyprland project CWD detection for `omarchy agent`, Claude Code, Codex, OpenCode, Gemini CLI & Antigravity ([#9](https://github.com/webmatze/omadive/issues/9))
 - [ ] **Streaming Local ASR (`sherpa-onnx` / `SenseVoice-Small`) & Neural VAD / Wake Word** ([#7](https://github.com/webmatze/omadive/issues/7), [#8](https://github.com/webmatze/omadive/issues/8))
-- [ ] **Coding-Agent Handoff Tool & Pluggable Live Vision-Motor Workers (`Dexter-1 0.8B`)** ([#6](https://github.com/webmatze/omadive/issues/6), [#9](https://github.com/webmatze/omadive/issues/9))
+- [ ] **Pluggable Live Vision-Motor Workers (`Dexter-1 0.8B` / `Valen-Decision-1.5`)** ([#6](https://github.com/webmatze/omadive/issues/6))
 
 ---
 
