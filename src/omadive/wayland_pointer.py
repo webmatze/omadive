@@ -32,6 +32,7 @@ WL_POINTER_AXIS_HORIZONTAL = 1
 WL_POINTER_AXIS_SOURCE_WHEEL = 0
 
 VIRTUAL_POINTER_MANAGER_IFACE = "zwlr_virtual_pointer_manager_v1"
+SCREENCOPY_MANAGER_IFACE = "zwlr_screencopy_manager_v1"
 
 
 def wl_fixed(value: float) -> int:
@@ -258,8 +259,8 @@ class WaylandVirtualPointer:
             self.roundtrip()
 
 
-def probe_virtual_pointer_support(socket_path: Path | None = None) -> tuple[bool, str]:
-    """Non-destructively check whether the active Wayland compositor exposes `zwlr_virtual_pointer_manager_v1`."""
+def probe_wayland_global(interface_name: str, socket_path: Path | None = None) -> tuple[bool, str]:
+    """Non-destructively check whether the active Wayland compositor advertises a given global interface."""
     try:
         path = socket_path or resolve_wayland_socket_path()
     except Exception as exc:
@@ -291,10 +292,10 @@ def probe_virtual_pointer_support(socket_path: Path | None = None) -> tuple[bool
                 if oid == 2 and opcode == 0 and len(payload) >= 8:
                     _g_name, slen = struct.unpack("<II", payload[:8])
                     iface = payload[8 : 8 + max(0, slen - 1)].decode("utf-8", errors="replace")
-                    if iface == VIRTUAL_POINTER_MANAGER_IFACE:
-                        return True, f"{VIRTUAL_POINTER_MANAGER_IFACE} available on {path.name}"
+                    if iface == interface_name:
+                        return True, f"{interface_name} available on {path.name}"
                 elif oid == 3 and opcode == 0:
-                    return False, f"Compositor on {path.name} does not advertise {VIRTUAL_POINTER_MANAGER_IFACE}"
+                    return False, f"Compositor on {path.name} does not advertise {interface_name}"
     except Exception as exc:
         return False, str(exc)
     finally:
@@ -302,3 +303,13 @@ def probe_virtual_pointer_support(socket_path: Path | None = None) -> tuple[bool
             sock.close()
         except OSError:
             pass
+
+
+def probe_virtual_pointer_support(socket_path: Path | None = None) -> tuple[bool, str]:
+    """Non-destructively check whether the active Wayland compositor exposes `zwlr_virtual_pointer_manager_v1`."""
+    return probe_wayland_global(VIRTUAL_POINTER_MANAGER_IFACE, socket_path=socket_path)
+
+
+def probe_screencopy_support(socket_path: Path | None = None) -> tuple[bool, str]:
+    """Non-destructively check whether the active Wayland compositor exposes `zwlr_screencopy_manager_v1`."""
+    return probe_wayland_global(SCREENCOPY_MANAGER_IFACE, socket_path=socket_path)

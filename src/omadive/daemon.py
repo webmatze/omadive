@@ -24,6 +24,7 @@ from omadive.audio.capture import (
 from omadive.audio.playback import PipeWireAudioPlayer
 from omadive.config import DEFAULT_PROVIDER_MODELS, AudioConfig, OmadiveConfig
 from omadive.live import AudioPlayerFactory, LiveVoiceController, PcmStreamFactory
+from omadive.motor import abort_active_motor_runs
 from omadive.providers.factory import create_llm_provider, create_stt_provider
 from omadive.providers.realtime import RealtimeSession, create_realtime_session
 from omadive.tools import ToolRegistry, create_default_registry
@@ -518,6 +519,8 @@ class OmadiveDaemon:
         self._confirm_future = None
 
         await self._stop_tts()
+
+        abort_active_motor_runs()
 
         if self._live_controller is not None:
             await self._live_controller.abort()

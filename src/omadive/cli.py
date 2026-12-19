@@ -706,15 +706,17 @@ def main(argv: list[str] | None = None) -> int:
             )
             raise SystemExit(1) from exc
         from omadive.tools.coding import set_default_coding_agent
+        from omadive.tools.motor import set_default_motor_config
 
         set_default_coding_agent(config.safety.coding_agent)
+        set_default_motor_config(config.motor)
         dry_run = config.safety.mode == "dry-run"
         allow_destructive = bool(args.allow_destructive) or config.safety.mode == "permissive"
         blocked_tools: set[str] = set()
         if not allow_destructive:
             blocked_tools.update(config.safety.confirm_tools)
             if config.safety.confirm_pointer:
-                blocked_tools.update({"click_at", "drag_mouse"})
+                blocked_tools.update({"click_at", "drag_mouse", "run_vision_motor"})
         audit_logger = AuditLogger(
             config.safety.audit_log_path,
             enabled=config.safety.audit_log,

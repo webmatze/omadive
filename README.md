@@ -11,7 +11,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Omarchy / Hyprland](https://img.shields.io/badge/Omarchy-Hyprland%200.55%2B-89b4fa)](https://omarchy.org)
 [![MCP Compatible](https://img.shields.io/badge/MCP-stdio%20%26%20HTTP-a6e3a1)](https://modelcontextprotocol.io)
-[![Status: Phase 2B Live](https://img.shields.io/badge/Status-Phase%202B%20Live-brightgreen)](#-roadmap)
+[![Status: Phase 3 Complete](https://img.shields.io/badge/Status-Phase%203%20Complete-brightgreen)](#-roadmap)
 
 [Why Omadive](#-why-omadive) · [What You Can Say](#-just-say-it) · [60-Second Quick Start](#-60-second-quick-start) · [MCP Server](#-built-in-mcp-server) · [Architecture](#-architecture) · [Roadmap](#-roadmap)
 
@@ -29,7 +29,7 @@ OpenAI's **Skydive** showed what real-time voice control feels like — locked t
 - 🔒 **Privacy-first Push-to-Talk by default:** Your microphone stays **100% off** until you hold your PTT key (`F9` or `ALT + SPACE`). Accidental taps (< `350 ms`) and silent holds are discarded locally — **0 bytes ever leave your machine.**
 - 🟢 **Native Omarchy Top-Bar Widget:** A Quickshell / QML icon right in your status bar shows live state at a glance (*Off · Ready · Recording · Working · Error*). Left-click toggles; right-click is an instant kill-switch.
 - 🔌 **Built-in MCP Server (`stdio` + Streamable HTTP):** Every single desktop tool is automatically exposed via the **Model Context Protocol** — so Claude Code, Gemini CLI, Antigravity, Cursor, or your own agents can drive your desktop too.
-- 🧠 **Bring Your Own AI (Cloud or 100% Local):** Live today with **Google Gemini** (native audio-to-tool-calling in one roundtrip), with a provider-agnostic architecture built for **OpenAI, Anthropic, OpenRouter, and fully local Ollama + Whisper**.
+- 🧠 **Bring Your Own AI (Cloud or 100% Local):** Works out of the box with **Google Gemini, OpenAI, Anthropic, OpenRouter, Ollama, and `omarchy models`** — plus real-time bidirectional streaming (`omadive mode live`), low-latency local ASR (`whisper-cli` / `sherpa-onnx` / `faster-whisper`), and pluggable local/Tailnet vision-motor workers (`Dexter-1` / `Valen-Decision-1.5`).
 
 ### How Omadive Compares
 
@@ -39,10 +39,10 @@ OpenAI's **Skydive** showed what real-time voice control feels like — locked t
 | **Native Window Manager IPC** | Accessibility / Pixels | Accessibility / Pixels | **Hyprland JSON + Lua IPC (`hl.dsp.*`)** |
 | **Native Top-Bar Integration** | ChatGPT Overlay | macOS Menu Bar | **Omarchy Quickshell Plugin (`BarWidget.qml`)** |
 | **Push-to-Talk Privacy Guard** | Always-on stream | Voice / Text | **Mic off until held + local silence filter** |
-| **Bring Your Own AI Model** | ❌ OpenAI only | ✅ Multi-provider | **✅ Gemini now · OpenAI / Claude / Local soon** |
-| **100% Local / Offline Stack** | ❌ | ✅ Ollama / vLLM | **🔜 Ollama / vLLM + faster-whisper** |
-| **Built-in MCP Server** | ❌ | ❌ | **✅ `stdio` + Streamable HTTP (23 tools + state)** |
-| **Screen Vision & Mouse Control** | ✅ Real-time video | ✅ Screenshots + clicks | **🔜 Phase 2 (`grim` + Wayland virtual pointer)** |
+| **Bring Your Own AI Model** | ❌ OpenAI only | ✅ Multi-provider | **✅ Gemini · OpenAI · Claude · OpenRouter · Ollama · `omarchy models`** |
+| **100% Local / Offline Stack** | ❌ | ✅ Ollama / vLLM | **✅ Ollama / `omarchy models` + `whisper-cli` / `sherpa-onnx` / `faster-whisper`** |
+| **Built-in MCP Server** | ❌ | ❌ | **✅ `stdio` + Streamable HTTP (47 tools + state)** |
+| **Screen Vision & Mouse Control** | ✅ Real-time video | ✅ Screenshots + clicks | **✅ AT-SPI + `grim` + `zwlr_virtual_pointer_v1` + Dexter/Valen motor** |
 | **License** | Proprietary (Pro tier) | MIT | **MIT (Open Source)** |
 
 ---
@@ -263,6 +263,19 @@ coding_agent = "auto"   # "auto" (prefers direct CLIs) | "claude" | "codex" | "o
 [fast_path]
 enabled = true          # <30ms local pre-router (0 LLM tokens for common commands)
 
+# Optional pluggable live vision-motor worker (e.g. Dexter-1 0.8B / Valen-Decision-1.5)
+# Point at a local CUDA GPU, a remote Tailnet GPU (`omarchy models network`), or `"auto"` for `omarchy models`:
+[motor]
+# endpoint = "ws://127.0.0.1:8766/ws"          # WebSocket motor worker (or ws://<tailnet-host>:8766/ws)
+# endpoint = "http://127.0.0.1:8767/mcp"       # Or Streamable HTTP MCP motor server (or "stdio:dexter-mcp")
+# endpoint = "auto"                            # Auto-discover running motor worker via `omarchy models status --json`
+transport = "auto"                             # "auto" | "websocket" | "mcp"
+model_hint = "dexter-1"                        # "dexter-1" | "valen-decision-1.5" | "auto"
+allow_keyboard = false                         # Keep false so worker type/key actions escalate to planner safety gates
+target_fps = 5.0
+max_steps = 40
+min_confidence = 0.35
+
 # Optional custom instant voice macros
 [[fast_path.macros]]
 phrases = ["focus mode", "deep focus"]
@@ -275,7 +288,7 @@ actions = [
 
 > **Note on voice + fast-path:** Fast-path always runs on text commands (`omadive run`) and on voice commands whenever speech-to-text transcription runs first (`whisper-cli`, `sherpa-onnx`, `faster-whisper`, `openai-whisper`, or any non-Gemini LLM). In default Gemini native-audio mode (`provider = "gemini"` + `stt_provider = "auto"`), raw audio is sent directly to Gemini without local transcription; set `stt_provider = "whisper-cli"` (or `"sherpa-onnx"` / `"faster-whisper"`) under `[provider]` if you want local `<30ms` fast-path routing for voice even with Gemini as the fallback planner.
 >
-> **Environment overrides for local speech stack:** `OMADIVE_STT_PROVIDER`, `OMADIVE_SHERPA_MODEL`, `OMADIVE_FASTER_WHISPER_MODEL`, `OMADIVE_VAD_BACKEND`, `OMADIVE_VAD_THRESHOLD`, `OMADIVE_WAKE_WORD`, `OMADIVE_WAKE_WORD_MODELS`, `OMADIVE_WAKE_WORD_THRESHOLD`, `OMADIVE_WAKE_WORD_WINDOW_SECONDS`.
+> **Environment overrides for local speech & vision-motor stack:** `OMADIVE_STT_PROVIDER`, `OMADIVE_SHERPA_MODEL`, `OMADIVE_FASTER_WHISPER_MODEL`, `OMADIVE_VAD_BACKEND`, `OMADIVE_VAD_THRESHOLD`, `OMADIVE_WAKE_WORD`, `OMADIVE_WAKE_WORD_MODELS`, `OMADIVE_WAKE_WORD_THRESHOLD`, `OMADIVE_WAKE_WORD_WINDOW_SECONDS`, `OMADIVE_MOTOR_ENDPOINT`, `OMADIVE_MOTOR_TRANSPORT`, `OMADIVE_MOTOR_MODEL`, `OMADIVE_MOTOR_FPS`, `OMADIVE_MOTOR_MAX_STEPS`, `OMADIVE_MOTOR_MIN_CONFIDENCE`, `OMADIVE_MOTOR_ALLOW_KEYBOARD`.
 
 ### One-Command Setup & Packaging
 
@@ -292,7 +305,7 @@ omarchy plugin add https://github.com/webmatze/omadive.git --enable
 ### Useful CLI Commands
 
 ```bash
-# Inspect all 45 registered tools (Hyprland, Wayland, Vision, Pointer, System, and Omarchy-native)
+# Inspect all 47 registered tools (Hyprland, Wayland, Vision, Pointer, Vision-Motor, Coding, System, and Omarchy-native)
 omadive tools
 
 # Preview where Omadive would click on the click-through overlay without actually clicking
@@ -390,7 +403,7 @@ systemctl --user enable --now omadive.service
 - [x] **Instant Physical Takeover Guard:** Automatically releases held buttons and aborts automated drags if you move your physical mouse
 - [x] **Click-Through Quickshell Target Overlay (`wlr-layer-shell`):** Live reticle & bounding-box highlights, `--show` visual preview mode, and optional `safety.confirm_pointer` click confirmation
 
-### Phase 3 — Real-Time Streaming, Speed & Ecosystem *(🚧 In Progress)*
+### Phase 3 — Real-Time Streaming, Speed & Ecosystem *(✅ Shipped)*
 - [x] **Local Fast-Path Pre-Router & Custom Macros:** <30 ms zero-LLM execution for common EN/DE commands & user-defined `config.toml` macros ([#5](https://github.com/webmatze/omadive/issues/5))
 - [x] **One-Command Setup, AUR `PKGBUILD` & `omarchy plugin add` Support** ([#10](https://github.com/webmatze/omadive/issues/10))
 - [x] **GitHub Actions CI & Offline Evaluation Suite** ([#13](https://github.com/webmatze/omadive/issues/13))
@@ -400,7 +413,7 @@ systemctl --user enable --now omadive.service
 - [x] **Coding-Agent Handoff Tool:** Guarded `handoff_coding_task` with active Hyprland project CWD detection for `omarchy agent`, Claude Code, Codex, OpenCode, Gemini CLI & Antigravity ([#9](https://github.com/webmatze/omadive/issues/9))
 - [x] **Low-Latency Local ASR (`sherpa-onnx` / `SenseVoice-Small` & `faster-whisper`)** ([#8](https://github.com/webmatze/omadive/issues/8))
 - [x] **Local Neural VAD (`Silero VAD`) & Optional Offline Wake Word (`openWakeWord`)** ([#7](https://github.com/webmatze/omadive/issues/7))
-- [ ] **Pluggable Live Vision-Motor Workers (`Dexter-1 0.8B` / `Valen-Decision-1.5`)** ([#6](https://github.com/webmatze/omadive/issues/6))
+- [x] **Pluggable Live Vision-Motor Workers (`Dexter-1 0.8B` / `Valen-Decision-1.5`) via WebSocket & MCP** ([#6](https://github.com/webmatze/omadive/issues/6))
 
 ---
 
