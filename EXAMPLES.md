@@ -1,146 +1,206 @@
-# Omadive – Voice Command Examples
+# Omadive – Voice, Macro & MCP Command Examples
 
-Here is a collection of voice commands you can execute with **Omadive** on your Omarchy desktop (via Push-to-Talk with `F9` / `ALT + SPACE`, `omadive listen-once`, or `omadive run "..."`).
+A practical showcase of what you can do with **Omadive** across all **47 desktop tools** — via Push-to-Talk (`F9` / `ALT + SPACE`), continuous Silero VAD / Wake Word, full-duplex Live streaming (`omadive mode live`), the CLI (`omadive run "..."`), or external AI agents over **MCP**.
 
-Omadive understands natural phrasing in **English, German, and other languages** supported by your configured AI provider (configure your preferred language via `OMADIVE_LANGUAGE` or `config.toml`) — there is no rigid syntax to memorize.
+Omadive understands natural phrasing in **English, German, and other languages** supported by your configured AI provider (`OMADIVE_LANGUAGE` or `language` in `~/.config/omadive/config.toml`) — there is no rigid syntax to memorize.
 
 ---
 
-## 1. Launching Apps & Websites
+## 1. `<30 ms` Instant Fast-Path & Custom Voice Macros (0 LLM Tokens)
+
+Everyday single commands bypass the LLM completely and execute locally in under 30 ms (works on `omadive run` and whenever local/text STT runs before planning):
+
+| Voice Command (EN / DE) | Instant Action |
+|---|---|
+| *"Workspace 2."* / *"Arbeitsfläche 2."* | Switches directly to workspace 2 (`switch_workspace`) |
+| *"Next workspace."* / *"Empty workspace."* | Jumps to next or next unused workspace |
+| *"Volume 40 percent."* / *"Volume up."* / *"Mute."* | Adjusts or mutes PipeWire audio (`set_volume`) |
+| *"Pause music."* / *"Next track."* / *"Resume."* | Controls active media player (`media_control`) |
+| *"Night light on."* / *"Do Not Disturb."* / *"Zen mode."* | Toggles Omarchy night light, DND, or fullscreen desktop |
+| *"Hide top bar."* / *"Toggle window gaps."* / *"Stay awake."* | Toggles bar visibility, Hyprland gaps, or caffeine mode |
+| *"Toggle floating."* / *"Maximize."* / *"Fullscreen."* / *"Pin window."* | Instant Hyprland window toggles |
+
+### Ready-to-Paste Custom Macros (`~/.config/omadive/config.toml`)
+
+Chain **any** of the 47 tools behind a single custom phrase — zero tokens, zero latency:
+
+```toml
+[[fast_path.macros]]
+phrases = ["focus mode", "deep focus"]
+reply = "Focus mode enabled on workspace 5."
+actions = [
+  { tool = "switch_workspace", arguments = { target = "5" } },
+  { tool = "toggle_dnd", arguments = {} },
+  { tool = "toggle_fullscreen_desktop", arguments = { state = "on" } },
+]
+
+[[fast_path.macros]]
+phrases = ["presentation mode", "demo mode"]
+reply = "Presentation mode active."
+actions = [
+  { tool = "toggle_dnd", arguments = {} },
+  { tool = "toggle_stay_awake", arguments = { mode = "stay-awake" } },
+  { tool = "toggle_bar", arguments = { state = "hide" } },
+]
+
+[[fast_path.macros]]
+phrases = ["night coding", "late night mode"]
+reply = "Switched to Tokyo Night with night light on."
+actions = [
+  { tool = "set_theme", arguments = { theme = "Tokyo Night" } },
+  { tool = "toggle_nightlight", arguments = { state = "on" } },
+  { tool = "set_brightness", arguments = { percent = 45 } },
+]
+```
+
+---
+
+## 2. Compound Multi-Step Workflows (The "One Breath" Superpower)
+
+Instead of six keybinds and three menus, say the whole intent in one sentence:
+
+- *"Open Firefox on workspace 2, send this terminal silently to workspace 5, switch the theme to Tokyo Night, and turn on night light."*
+- *"Remind me in 20 minutes to check the deployment, set power profile to performance, and pause the music."*
+- *"Open a terminal on workspace 2, make it wider, type `htop`, and press enter."*
+- *"Move Firefox to workspace 3, switch to workspace 1, and mute the audio."*
+- *"Focus the browser, open news.ycombinator.com, and maximize the window."*
+- *"Toggle floating, make this window smaller, and pin it across all workspaces."*
+
+---
+
+## 3. Launching Apps & Websites
+
+Omadive launches friendly aliases and any installed XDG `.desktop` application safely (including single-instance browsers targeted to a specific workspace, foreground or silent):
 
 | Voice Command | Action |
 |---|---|
 | *"Open a terminal."* | Launches your default terminal (`open_app`) |
 | *"Open the browser on workspace 2."* | Switches to workspace 2 and opens the browser |
 | *"Launch Spotify silently on workspace 4."* | Starts Spotify on workspace 4 without leaving your current workspace |
-| *"Open the calculator."* | Launches the calculator (`calculator` alias) |
-| *"Open the file manager."* | Launches your file manager (`files` alias) |
-| *"Start Obsidian."* | Launches any installed application by name |
+| *"Open the calculator."* / *"Open the file manager."* | Launches `calculator` or `files` alias |
+| *"Start Obsidian."* | Launches any installed `.desktop` application by name |
 | *"Open github.com in the browser."* | Opens `https://github.com` in your default browser (`open_url`) |
 
 ---
 
-## 2. Switching Workspaces
+## 4. Workspaces, Windows, Resizing & Layout
 
 | Voice Command | Action |
 |---|---|
-| *"Switch to workspace 3."* | Jumps directly to workspace 3 (`switch_workspace`) |
-| *"Go to the next workspace."* | Moves to the next workspace (`e+1`) |
-| *"Go back to the previous workspace."* | Moves to the previous workspace (`e-1`) |
-| *"Open an empty workspace."* | Switches to the next unused workspace (`empty`) |
+| *"Switch to workspace 3."* / *"Open an empty workspace."* | Switches to workspace 3 or the next unused workspace (`switch_workspace`) |
+| *"Focus Firefox."* / *"Focus the window on the left."* | Focuses by app/title query or direction (`focus_window`) |
+| *"Move this window to workspace 3."* | Moves the active window and follows it (`move_window_to_workspace`) |
+| *"Send the terminal silently to workspace 5."* | Moves the terminal without switching your active workspace (`follow: false`) |
+| *"Move this window to the right."* / *"Swap with the window on the left."* | Moves or swaps tiled windows (`move_window_direction`) |
+| *"Make this window larger."* / *"Make the terminal wider."* | Resizes by preset (`resize_window`) |
+| *"Make this window 200 pixels taller."* | Resizes by exact pixel delta (`dy: 200`) |
+| *"Toggle floating."* / *"Pin this window across all workspaces."* | Floats/centers or pins across workspaces (`toggle_floating`, `pin_window`) |
+| *"Go fullscreen."* / *"Maximize this window."* | True fullscreen or bar-preserving maximize (`toggle_fullscreen`) |
+| *"Toggle the split direction."* | Switches horizontal/vertical dwindle split (`toggle_split`) |
+| *"Close this window."* / *"Close the calculator."* | Confirmation-gated close in standard mode (`close_window`) |
 
 ---
 
-## 3. Focusing, Moving & Closing Windows
+## 5. Omarchy Native Controls (14 Built-in Tools)
 
 | Voice Command | Action |
 |---|---|
-| *"Focus Firefox."* | Activates the Firefox window (`focus_window`) |
-| *"Focus the window on the left."* | Moves focus left (`left` / `right` / `up` / `down`) |
-| *"Move this window to workspace 3."* | Moves the active window to workspace 3 and follows it |
-| *"Send the terminal silently to workspace 5."* | Moves the terminal to workspace 5 without switching view (`follow: false`) |
-| *"Move this window to the right."* | Moves the active tiled window right (`move_window_direction`) |
-| *"Swap this window with the one on the left."* | Swaps positions with the neighboring window (`swap: true`) |
-| *"Close this window."* | Closes the active window (`close_window`) |
-| *"Close the calculator."* | Closes a specific window matched by app class or title |
+| *"Which themes are installed?"* | Lists all installed Omarchy themes and the active one (`list_themes`) |
+| *"Switch theme to Nord."* / *"Change theme to Rose Pine."* | Switches the live Omarchy desktop theme (`set_theme`) |
+| *"Turn on night light."* / *"Toggle night light."* | Controls warm screen color temperature (`toggle_nightlight`) |
+| *"Toggle Do Not Disturb."* | Silences or restores notifications (`toggle_dnd`) |
+| *"Keep the computer awake."* / *"Allow idle again."* | Enables or disables stay-awake mode (`toggle_stay_awake`) |
+| *"Enable zen mode."* / *"Toggle fullscreen desktop."* | Hides the top bar and removes window gaps together (`toggle_fullscreen_desktop`) |
+| *"Hide the top bar."* / *"Show the top bar."* | Controls Omarchy bar visibility (`toggle_bar`) |
+| *"Toggle window gaps."* | Switches Hyprland gaps between zero and default (`toggle_window_gaps`) |
+| *"Toggle window transparency."* | Toggles transparency for only the focused window (`toggle_window_transparency`) |
+| *"Switch workspace layout to scrolling."* | Sets or cycles workspace layout (`cycle_workspace_layout`) |
+| *"Set brightness to 70 percent."* / *"Dim screen by 15 percent."* | Adjusts display brightness (`set_brightness`) |
+| *"Switch power profile to performance."* | Sets `power-saver`, `balanced`, or `performance` (`set_power_profile`) |
+| *"Remind me in 15 minutes to check the build."* | Creates an Omarchy desktop reminder (`manage_reminders`) |
+| *"Show my reminders."* / *"Clear all reminders."* | Lists or clears active reminders (`manage_reminders`) |
+| *"Show an OSD message: Recording started."* | Displays a themed Quickshell OSD banner (`show_osd`) |
 
 ---
 
-## 4. Resizing, Floating, Fullscreen & Layout
+## 6. Dictation, Keyboard Shortcuts, Clipboard, Audio & Media
 
 | Voice Command | Action |
 |---|---|
-| *"Make this window larger."* | Enlarges the active window (`resize_window`, preset `larger`) |
-| *"Make this window smaller."* | Shrinks the active window (`smaller`) |
-| *"Make the terminal wider."* | Widens the terminal window (`wider`) |
-| *"Make this window much narrower."* | Narrows the active window with a larger pixel step |
-| *"Make this window 200 pixels taller."* | Increases window height by `+200 px` (`dy: 200`) |
-| *"Toggle floating."* | Toggles floating mode and centers the window (`toggle_floating`) |
-| *"Pin this window across all workspaces."* | Pins a floating window on every workspace (`pin_window`) |
-| *"Go fullscreen."* | Toggles true fullscreen mode (`toggle_fullscreen`, mode `full`) |
-| *"Maximize this window."* | Maximizes the window while keeping the Omarchy bar visible (`maximize`) |
-| *"Toggle the split direction."* | Switches between horizontal and vertical dwindle split (`toggle_split`) |
-
----
-
-## 5. Dictation, Shortcuts & Clipboard
-
-| Voice Command | Action |
-|---|---|
-| *"Type: Hello, I'll be right there."* | Types text into the currently focused window (`type_text`) |
+| *"Type: Hello, I'll be right there."* | Types UTF-8 text into the focused window (`type_text`) |
 | *"Type git status and press enter."* | Types `git status` followed by `Return` (`press_enter: true`) |
-| *"Press Control T."* | Opens a new tab (`press_keys`: `ctrl+t`) |
-| *"Press Control Shift T."* | Reopens the last closed tab (`ctrl+shift+t`) |
-| *"Copy."* / *"Paste."* | Sends `ctrl+c` or `ctrl+v` |
-| *"Press Escape."* | Sends the Escape key (`Escape`) |
-| *"Copy this text to the clipboard: ..."* | Places text onto the Wayland clipboard (`set_clipboard`) |
-| *"What is currently in my clipboard?"* | Reads the Wayland clipboard (`get_clipboard`) |
-
----
-
-## 6. Volume, Media & Notifications
-
-| Voice Command | Action |
-|---|---|
-| *"Set volume to 50 percent."* | Sets system volume to 50% (`set_volume`) |
-| *"Turn the volume up."* / *"Lower volume by 15 percent."* | Adjusts volume relatively (`+10` / `-15`) |
-| *"Mute audio."* / *"Toggle mute."* | Mutes or toggles system audio (`mute`) |
-| *"Pause the music."* / *"Resume playback."* | Controls active media players via `playerctl` (`media_control`) |
-| *"Next track."* / *"Previous song."* | Skips forward or backward |
+| *"Press Control T."* / *"Press Control Shift T."* | Sends keyboard chords (`press_keys`) |
+| *"Copy."* / *"Paste."* / *"Press Escape."* | Sends `ctrl+c`, `ctrl+v`, or `Escape` |
+| *"Copy this text to the clipboard: ..."* | Copies text into the Wayland clipboard (`set_clipboard`) |
+| *"What is currently in my clipboard?"* | Reads current clipboard text (`get_clipboard`) |
+| *"Set volume to 50 percent."* / *"Lower volume by 15 percent."* | Absolute or relative PipeWire volume (`set_volume`) |
+| *"Mute audio."* / *"Toggle mute."* | Mutes or toggles audio (`set_volume`) |
+| *"Pause the music."* / *"Next track."* / *"Previous song."* | Controls active MPRIS players (`media_control`) |
 | *"Show a notification: Standup starts in 10 minutes."* | Sends a desktop notification (`send_notification`) |
 
 ---
 
-## 7. Omarchy Native Controls (Themes, Toggles, Brightness, Reminders & Power)
+## 7. Screen Vision, Wayland Pointer & Live Vision-Motor Workers
+
+Omadive prefers **zero-screenshot AT-SPI 2.0 accessibility inspection** first, falls back to privacy-scoped active-window `grim` screenshots only when needed, drives a pure-Python `zwlr_virtual_pointer_v1` cursor, and can delegate continuous visual drags to a configured **Dexter-1 0.8B / Valen-Decision-1.5** vision-motor worker:
 
 | Voice Command | Action |
 |---|---|
-| *"Which themes are installed?"* | Lists available Omarchy themes and the active theme (`list_themes`) |
-| *"Switch theme to Nord."* / *"Change theme to Rose Pine."* | Applies any installed Omarchy theme (`set_theme`) |
-| *"Turn on nightlight."* / *"Toggle nightlight."* | Sets or toggles screen color temperature (`toggle_nightlight`) |
-| *"Toggle Do Not Disturb."* | Toggles notification silencing (`toggle_dnd`) |
-| *"Keep the computer awake."* | Enables stay-awake / caffeine mode (`toggle_stay_awake`) |
-| *"Enable zen mode."* / *"Toggle fullscreen desktop."* | Hides the top bar and removes window gaps (`toggle_fullscreen_desktop`) |
-| *"Hide the top bar."* / *"Show the top bar."* | Hides, shows, or toggles Omarchy bar visibility (`toggle_bar`) |
-| *"Toggle window gaps."* | Switches Hyprland gaps between zero and default (`toggle_window_gaps`) |
-| *"Toggle window transparency."* | Toggles transparency for the currently focused window (`toggle_window_transparency`) |
-| *"Switch workspace layout to scrolling."* | Changes Hyprland workspace layout (`cycle_workspace_layout`) |
-| *"Set brightness to 70 percent."* / *"Dim screen by 15 percent."* | Adjusts display brightness (`set_brightness`) |
-| *"Switch power profile to performance."* | Sets Omarchy power profile (`set_power_profile`) |
-| *"Remind me in 15 minutes to check the build."* | Creates an Omarchy desktop reminder (`manage_reminders`) |
-| *"Show my reminders."* / *"Clear all reminders."* | Lists or clears pending reminders (`manage_reminders`) |
-
----
-
-## 8. Screen Vision, UI Elements & Wayland Mouse Control
-
-| Voice Command | Action |
-|---|---|
-| *"What buttons are in this window?"* | Queries the Linux AT-SPI accessibility tree without taking a screenshot (`get_ui_elements`) |
-| *"Look at this window and tell me what error is shown."* | Captures a privacy-scoped screenshot of only the active window (`capture_screen`) |
-| *"Click the Submit button."* | Locates the button via AT-SPI or window-scoped vision and clicks it via native Wayland `zwlr_virtual_pointer_v1` (`click_at`) |
-| *"Double-click the second file."* | Double-clicks at target coordinates (`click_at`, `clicks: 2`) |
-| *"Right-click on the link."* | Opens context menu (`click_at`, `button: "right"`) |
-| *"Scroll down on this page."* | Sends Wayland wheel scroll events (`scroll_at`, `vertical: 5`) |
-| *"Drag the slider to the right."* | Smoothly drags with automatic physical mouse takeover protection (`drag_mouse`) |
+| *"What buttons are in this window?"* | Queries the Linux AT-SPI accessibility tree with zero screenshots (`get_ui_elements`) |
+| *"Look at this window and tell me what error is shown."* | Captures an active-window-only screenshot (`capture_screen`) |
+| *"Click the Submit button."* | Locates via AT-SPI or vision and clicks via `zwlr_virtual_pointer_v1` (`click_at`) |
+| *"Double-click the second file."* / *"Right-click on the link."* | Double-click or right-click at target coordinates (`click_at`) |
+| *"Scroll down on this page."* | Sends Wayland scroll wheel events (`scroll_at`) |
+| *"Drag the slider to the right."* | Smooth drag with instant physical mouse takeover abort (`drag_mouse`) |
 | *"Show me where the Settings icon is."* | Highlights the target on the click-through Quickshell overlay without clicking (`show_target_overlay`) |
+| *"Use the vision motor to drag the exposure slider to 75 percent."* | Runs a closed-loop visual-motor worker (`run_vision_motor`) with physical takeover & `omadive abort` guardrails |
 
-*(Tip: Run `omadive --show run --daemon "Click the Search box"` to preview pointer targets visually on the overlay without clicking!)*
+> **Preview before clicking:** Run `omadive --show run --daemon "Click the Search box"` (or `"Drag the slider"`) to render the target reticle / Valen bounding box on the click-through overlay without actually clicking.
+>
+> **Instant takeover:** Nudge your physical mouse at any point during a drag or vision-motor loop and Omadive immediately releases held buttons and hands control back.
 
 ---
 
-## 9. Coding-Agent Handoff (Developer Workflows)
+## 8. Coding-Agent Handoff (Developer Workflows)
 
-Instead of trying to edit code with mouse clicks, Omadive can hand off engineering tasks directly to your local coding agent (`omarchy agent`, **Claude Code**, **Codex**, **OpenCode**, **Gemini CLI**, or **Antigravity**) in the currently active Hyprland terminal's git repository.
+Instead of editing code with mouse clicks, Omadive detects your active Hyprland terminal's git repository, pins the repo and target agent for one-click confirmation, and hands the task directly to your local coding CLI (**Claude Code**, **Codex**, **OpenCode**, **Gemini CLI**, **`agy`**, or **`omarchy agent`**):
 
 | Voice Command | Action |
 |---|---|
-| *"Hand off to my coding agent: fix the failing unit tests."* | Detects the active project directory and launches your configured coding CLI (`claude`/`codex`/`opencode`/`gemini`/`agy`, or `omarchy` if opted in) after pinning target repo & agent for local confirmation (`handoff_coding_task`) |
-| *"Ask Claude Code to refactor the config loader."* | Launches Claude Code interactively in the active project directory (`agent: "claude"`) |
+| *"Hand off to my coding agent: fix the failing unit tests."* | Detects the active git repo and launches your preferred coding CLI after local confirmation (`handoff_coding_task`) |
+| *"Ask Claude Code to refactor the config loader."* | Launches Claude Code interactively in the active project (`agent: "claude"`) |
 | *"Have Codex review the uncommitted git diff and summarize it."* | Runs `codex exec` in print mode and returns a concise summary (`agent: "codex"`, `mode: "print"`) |
 | *"Ask OpenCode to add type annotations to parser.py."* | Delegates the task to OpenCode in the detected project root (`agent: "opencode"`) |
+| *"Ask Gemini CLI to write tests for the fast-path router."* | Delegates the task to Gemini CLI in the detected repo (`agent: "gemini"`) |
 
-*(Safety note: `handoff_coding_task` requires local confirmation in `standard` mode by default — click the Omarchy bar icon or run `omadive confirm` to approve.)*
+> **Safety gate:** `handoff_coding_task` turns the Omarchy bar icon **Orange** in `standard` mode with the pinned project path and agent — **Left-click** (or `omadive confirm`) to approve, **Right-click** (or `omadive reject`) to cancel.
+
+---
+
+## 9. Hands-Free Modes: Full-Duplex Live, Wake Word & 100% Local Offline
+
+### Full-Duplex Bidirectional Streaming (`omadive mode live`)
+Switch live from the CLI or the top-bar Quick-Settings popup to talk naturally with **Gemini Live API** or **OpenAI Realtime API** (with instant barge-in when you interrupt mid-sentence):
+
+```bash
+omadive mode live
+```
+
+- *"Hey, what's open on workspace 2? ... Actually, move the browser over here and maximize it."*
+- *"Look at this error in the active window — explain it briefly and hand off a fix to Claude Code."*
+
+### Hands-Free Wake Word + Local Speech (Zero Cloud Traffic)
+Run completely offline with **Ollama / `omarchy models`**, **`sherpa-onnx` / `faster-whisper` / `whisper-cli`**, **Silero VAD**, **openWakeWord**, and optional **`omarchy voice say`** spoken confirmations:
+
+```bash
+# Hot-swap to local Ollama or Omarchy Models without restarting the daemon
+omadive provider ollama --model qwen2.5:7b --stt faster-whisper
+# Or auto-discover local / Tailnet models from `omarchy models`
+omadive provider omarchy --stt sherpa-onnx
+
+# Enable optional spoken replies via `omarchy voice say`
+omadive tts on
+```
 
 ---
 
@@ -152,23 +212,24 @@ Instead of trying to edit code with mouse clicks, Omadive can hand off engineeri
 | *"What is running on workspace 2?"* | Filters open windows by workspace 2 |
 | *"Which workspace am I on?"* | Checks the active workspace (`list_workspaces`) |
 | *"Which monitors are connected?"* | Lists connected monitors and resolutions (`list_monitors`) |
+| *"Where is my cursor right now?"* | Returns logical Hyprland cursor coordinates (`get_cursor_position`) |
 
 ---
 
-## 11. Multi-Step Chained Commands
+## 11. Zero-Voice Superpower: MCP Prompts for Your Coding Agents
 
-Omadive can chain multiple tool calls from a single spoken sentence:
+Even if you never touch a microphone, connecting **Claude Code, Gemini CLI, Antigravity, Cursor, or OpenCode** to `omadive mcp` lets you type prompts like these inside your agent:
 
-- *"Open a terminal on workspace 2 and make it wider."*
-- *"Move Firefox to workspace 3, switch to workspace 1, and pause the music."*
-- *"Open the browser, go to news.ycombinator.com, and maximize the window."*
-- *"Focus the terminal, type htop, and press enter."*
-- *"Toggle floating, make the window smaller, and pin it."*
+- *"Check `omadive://state/desktop`, open my local dev server `http://localhost:3000` on workspace 2, take an active-window screenshot, and verify the header layout."*
+- *"Inspect the active app's UI elements via AT-SPI, click the 'Run Checks' button, and tell me what changed."*
+- *"Move my browser next to this terminal on workspace 1, set the Omarchy theme to Nord, and copy the generated SQL query to my clipboard."*
+- *"Send me an Omarchy notification and OSD banner when the test suite finishes."*
 
 ---
 
 ## Tips for Best Results
 
-- **Speak naturally while holding Push-to-Talk:** Hold `F9` (or `ALT + SPACE`), speak your command, and release right after finishing.
-- **Dry-run from the CLI:** Run `omadive --dry-run run "<command>"` to inspect which tools Omadive would invoke without modifying your desktop.
-- **Quick settings & instant stop:** **Right-click** the Omadive icon in the Omarchy bar to open Quick Settings (mode, provider, TTS, history, Approve/Reject), or **middle-click** (or run `omadive abort` / `omadive cancel`) to stop immediately.
+- **Push-to-Talk stays private:** Hold `F9` (or `ALT + SPACE`), speak naturally, and release. Taps shorter than `350 ms` and silent holds are dropped locally.
+- **Dry-run before executing:** `omadive --dry-run run "<command>"` shows the exact planned tool calls without touching your desktop.
+- **Visual preview before clicking:** `omadive --show run --daemon "<command>"` highlights pointer/motor targets on the overlay without clicking.
+- **Bar Quick-Settings & kill-switch:** **Right-click** the top-bar icon to switch modes, providers, TTS, inspect history, or Approve/Reject; **middle-click** (or press `SUPER + Escape` / run `omadive abort`) to halt any running action immediately.
