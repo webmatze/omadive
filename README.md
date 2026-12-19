@@ -17,6 +17,12 @@ Inspired by OpenAI Skydive & Freefall, built from the ground up for [Omarchy Lin
 
 [Why Omadive](#-why-omadive) · [Showcase](#-see-what-one-sentence-can-do) · [47 Tools](#-47-desktop-tools-at-a-glance) · [Safety & Privacy](#-safety--privacy) · [60-Second Quick Start](#-60-second-quick-start) · [MCP Server](#-built-in-mcp-server) · [Architecture](#-architecture) · [Roadmap](#-roadmap)
 
+<br/>
+
+<img src="docs/assets/omadive-demo-preview.gif" alt="Omadive real-time demo preview: compound Omarchy workflow, theme switch, Quick-Settings popup, and Wayland pointer control" width="880" />
+
+<sub>*Real-time capture on Omarchy Linux: compound Hyprland + Omarchy voice command, live theme switch & Night Light, and native Quickshell Quick-Settings popup.*</sub>
+
 </div>
 
 ---

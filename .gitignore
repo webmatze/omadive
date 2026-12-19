@@ -10,3 +10,4 @@ build/
 .env
 *.wav
 *.pcm
+demo_output/
