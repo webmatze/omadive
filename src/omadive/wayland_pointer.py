@@ -230,32 +230,53 @@ class WaylandVirtualPointer:
         self._send(wl_pack_msg(pid, 2, payload) + wl_pack_msg(pid, 4))
         self.roundtrip()
 
-    def scroll(self, *, vertical: int = 0, horizontal: int = 0, step_px: float = 15.0) -> None:
-        """Emit discrete wheel scroll ticks (positive vertical = scroll down, negative = scroll up)."""
+    def scroll(self, *, vertical: int = 0, horizontal: int = 0, step_px: float = 28.0) -> None:
+        """Emit smooth discrete wheel scroll ticks (positive vertical = scroll down, negative = scroll up)."""
         pid = self._require_pointer()
-        msgs: list[bytes] = []
-        if vertical != 0 or horizontal != 0:
-            msgs.append(wl_pack_msg(pid, 5, struct.pack("<I", WL_POINTER_AXIS_SOURCE_WHEEL)))
-        now = self._now_ms()
-        if vertical != 0:
-            msgs.append(
-                wl_pack_msg(
-                    pid,
-                    7,
-                    struct.pack("<IIii", now, WL_POINTER_AXIS_VERTICAL, wl_fixed(vertical * step_px), int(vertical)),
+        v_rem = int(vertical)
+        h_rem = int(horizontal)
+        if v_rem == 0 and h_rem == 0:
+            return
+
+        steps = max(abs(v_rem), abs(h_rem))
+        v_sign = 1 if v_rem > 0 else (-1 if v_rem < 0 else 0)
+        h_sign = 1 if h_rem > 0 else (-1 if h_rem < 0 else 0)
+
+        for idx in range(steps):
+            msgs: list[bytes] = [wl_pack_msg(pid, 5, struct.pack("<I", WL_POINTER_AXIS_SOURCE_WHEEL))]
+            now = self._now_ms()
+            if idx < abs(v_rem):
+                msgs.append(
+                    wl_pack_msg(
+                        pid,
+                        7,
+                        struct.pack("<IIii", now, WL_POINTER_AXIS_VERTICAL, wl_fixed(v_sign * step_px), v_sign),
+                    )
                 )
-            )
-        if horizontal != 0:
-            msgs.append(
-                wl_pack_msg(
-                    pid,
-                    7,
-                    struct.pack("<IIii", now, WL_POINTER_AXIS_HORIZONTAL, wl_fixed(horizontal * step_px), int(horizontal)),
+            if idx < abs(h_rem):
+                msgs.append(
+                    wl_pack_msg(
+                        pid,
+                        7,
+                        struct.pack("<IIii", now, WL_POINTER_AXIS_HORIZONTAL, wl_fixed(h_sign * step_px), h_sign),
+                    )
                 )
-            )
-        if msgs:
             msgs.append(wl_pack_msg(pid, 4))  # frame
             self._send(b"".join(msgs))
+            self.roundtrip()
+            if idx + 1 < steps:
+                time.sleep(0.018)
+
+        # Send axis_stop (opcode 6) so Wayland clients finalize the wheel gesture cleanly
+        stop_msgs: list[bytes] = []
+        now = self._now_ms()
+        if v_rem != 0:
+            stop_msgs.append(wl_pack_msg(pid, 6, struct.pack("<II", now, WL_POINTER_AXIS_VERTICAL)))
+        if h_rem != 0:
+            stop_msgs.append(wl_pack_msg(pid, 6, struct.pack("<II", now, WL_POINTER_AXIS_HORIZONTAL)))
+        if stop_msgs:
+            stop_msgs.append(wl_pack_msg(pid, 4))  # frame
+            self._send(b"".join(stop_msgs))
             self.roundtrip()
 
 

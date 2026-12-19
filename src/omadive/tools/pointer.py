@@ -290,20 +290,23 @@ async def click_at(
     any_button_sent = False
 
     def _do_click() -> None:
+        import time
+
         nonlocal any_button_sent
         pressed = False
         with _create_virtual_pointer() as vp:
             try:
                 vp.move_absolute(vx, vy, x_ext, y_ext)
+                # Let Wayland clients (especially Chromium/Electron) settle hover & hit-test before pressing
+                time.sleep(0.05)
                 for idx in range(count):
                     any_button_sent = True
                     vp.button_press(btn)
                     pressed = True
+                    time.sleep(0.04)
                     vp.button_release(btn)
                     pressed = False
                     if idx + 1 < count:
-                        import time
-
                         time.sleep(0.06)
             finally:
                 if pressed:
@@ -451,11 +454,14 @@ async def scroll_at(
         return {"preview_only": True, "action": "scroll_at", "vertical": v, "horizontal": h, **info}
 
     def _do_scroll() -> None:
+        import time
+
         with _create_virtual_pointer() as vp:
             if target_coords is not None:
                 lx, ly, bounds = target_coords
                 vx, vy, x_ext, y_ext = _to_virtual_pointer_coords(lx, ly, bounds)
                 vp.move_absolute(vx, vy, x_ext, y_ext)
+                time.sleep(0.03)
             vp.scroll(vertical=v, horizontal=h)
 
     try:
