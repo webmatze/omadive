@@ -299,29 +299,50 @@ def _calibrate_bar_icon_physical(omadive_bin: str) -> tuple[int, int]:
     return 1310, 28
 
 
-def _locate_orange_bar_icon_physical(fallback: tuple[int, int]) -> tuple[int, int]:
-    """Locate the glowing Orange (#fab387) Omadive safety-gate icon in the live top bar (physical px)."""
+def _locate_osd_confirm_buttons_physical() -> tuple[tuple[int, int], tuple[int, int]] | None:
+    """Locate physical `(cancel_xy, approve_xy)` button centers inside the bottom interactive confirmation OSD.
+
+    Finds the exact top & bottom straight horizontal `#fab387` border rows of `osdCard`, which is
+    100% immune to bright orange sunset wallpapers.
+    """
     from PIL import Image
 
-    with tempfile.TemporaryDirectory(prefix="omadive-orange-") as tmp:
-        shot = Path(tmp) / "bar.png"
+    mon = _get_demo_monitor()
+    scale = float(mon.get("scale", 1.0) or 1.0)
+    with tempfile.TemporaryDirectory(prefix="omadive-osd-btn-") as tmp:
+        shot = Path(tmp) / "osd.png"
         _run(["grim", "-o", DEMO_MONITOR_NAME, str(shot)], check=False)
         if not shot.is_file():
-            return fallback
+            return None
         img = Image.open(shot).convert("RGB")
         w, h = img.size
         px = img.load()
-        xs: list[int] = []
-        ys: list[int] = []
-        for y in range(min(56, h)):
-            for x in range(int(w * 0.52), int(w * 0.80)):
-                r, g, b = px[x, y]
-                if r > 205 and 130 < g < 210 and b < 165 and (r - b) > 60:
-                    xs.append(x)
-                    ys.append(y)
-        if len(xs) >= 12:
-            return round(sum(xs) / len(xs)), round(sum(ys) / len(ys))
-    return fallback
+
+        def _is_border_orange(rgb: tuple[int, int, int]) -> bool:
+            r, g, b = rgb
+            return r > 215 and 155 < g < 200 and 110 < b < 160
+
+        bot_y, bot_xs = 0, []
+        for y in range(int(h * 0.88), int(h * 0.97)):
+            xs = [x for x in range(220, w - 220) if _is_border_orange(px[x, y])]
+            if len(xs) > len(bot_xs):
+                bot_y, bot_xs = y, xs
+
+        top_y, top_xs = 0, []
+        for y in range(int(h * 0.78), int(h * 0.89)):
+            xs = [x for x in range(220, w - 220) if _is_border_orange(px[x, y])]
+            if len(xs) > len(top_xs):
+                top_y, top_xs = y, xs
+
+        if len(bot_xs) < 120 or len(top_xs) < 120:
+            return None
+
+        # Straight horizontal border stops ~23 logical px inside each rounded capsule end
+        card_x1 = max(bot_xs) + round(23.0 * scale)
+        cy = (top_y + bot_y) // 2
+        approve_x = int(card_x1 - round(49.0 * scale))
+        cancel_x = int(card_x1 - round(130.0 * scale))
+        return (cancel_x, cy), (approve_x, cy)
 
 
 def _locate_active_bar_icon_physical(fallback: tuple[int, int]) -> tuple[int, int]:
@@ -813,17 +834,17 @@ class DemoDirector:
         time.sleep(1.1)
 
         self._speak_ptt_command("b3_close", expect_state="confirming", wait_timeout=25.0)
-        time.sleep(1.7)
+        time.sleep(2.4)  # Let viewers see the live countdown ring tick down (30 -> 28)!
 
-        # Dynamically locate the Orange #fab387 safety-gate icon and RIGHT-CLICK to Reject!
-        orange_phys = _locate_orange_bar_icon_physical(self.bar_icon_phys)
-        self.bar_icon_phys = orange_phys
-        self._log(f"Beat 3 orange icon located at physical {orange_phys}")
+        # Click the 'Cancel' button directly inside the interactive confirmation OSD!
+        osd_btns = _locate_osd_confirm_buttons_physical()
+        cancel_phys = osd_btns[0] if osd_btns else (1068, 961)
+        self._log(f"Beat 3 OSD Cancel button located at physical {cancel_phys}")
         self._mark("b3_reject_click")
         assert self._watcher is not None
         seq_pre_reject = self._watcher.seq
-        cur_pos = _glide_and_click_physical(orange_phys[0], orange_phys[1], button="right", duration_s=0.5)
-        self._log(f"Beat 3 reject right-clicked at logical {cur_pos}")
+        cur_pos = _glide_and_click_physical(cancel_phys[0], cancel_phys[1], button="left", duration_s=0.55)
+        self._log(f"Beat 3 OSD Cancel clicked at logical {cur_pos}")
         settled = self._watcher.wait_for(
             lambda s: s.get("state") == "armed",
             timeout=2.5,
@@ -833,7 +854,7 @@ class DemoDirector:
             self._log("Fallback: sending `omadive reject` so Beat 4 never blocks.")
             _run([self.omadive_bin, "reject"], check=False)
             self._watcher.wait_for(lambda s: s.get("state") == "armed", timeout=3.0)
-        time.sleep(0.8)
+        time.sleep(1.0)
 
         # === BEAT 4: Coding-Agent Handoff ===
         self._mark("beat4_start")
@@ -847,15 +868,16 @@ class DemoDirector:
         time.sleep(0.55)
 
         self._speak_ptt_command("b4_handoff", expect_state="confirming", wait_timeout=25.0)
-        time.sleep(1.6)
+        time.sleep(2.4)  # Let viewers read the repo/task & countdown ring!
 
-        # Locate Orange icon and LEFT-CLICK to Approve!
-        orange_phys4 = _locate_orange_bar_icon_physical(self.bar_icon_phys)
-        self._log(f"Beat 4 orange icon located at physical {orange_phys4}")
+        # Click the 'Approve' button directly inside the interactive confirmation OSD!
+        osd_btns4 = _locate_osd_confirm_buttons_physical()
+        approve_phys = osd_btns4[1] if osd_btns4 else (1202, 961)
+        self._log(f"Beat 4 OSD Approve button located at physical {approve_phys}")
         self._mark("b4_approve_click")
         seq_pre_approve = self._watcher.seq
-        cur_pos = _glide_and_click_physical(orange_phys4[0], orange_phys4[1], button="left", duration_s=0.5)
-        self._log(f"Beat 4 approve left-clicked at logical {cur_pos}")
+        cur_pos = _glide_and_click_physical(approve_phys[0], approve_phys[1], button="left", duration_s=0.55)
+        self._log(f"Beat 4 OSD Approve clicked at logical {cur_pos}")
         settled4 = self._watcher.wait_for(
             lambda s: s.get("state") == "armed",
             timeout=3.0,

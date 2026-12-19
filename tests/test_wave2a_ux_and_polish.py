@@ -486,6 +486,10 @@ def test_bar_widget_qml_uses_real_omarchy_colors_and_popup_controls() -> None:
         "osdToastWindow",
         "osd_toast",
         "Text.WordWrap",
+        "countdownRing",
+        "osdConfirmCardMask",
+        "cancelBtn",
+        "approveBtn",
     ):
         assert required in qml, f"Missing expected popup control {required!r} in BarWidget.qml"
 
@@ -514,20 +518,23 @@ async def test_daemon_emits_structured_multiline_osd_toast_and_auto_clears(tmp_p
     assert toast["icon"] == "󰍬"
     assert toast["duration_ms"] == 600
 
-    # Confirmation warning maps freedesktop icon name to Nerd Font glyph and carries subtitle
+    # Confirmation warning maps freedesktop icon name to Nerd Font glyph and carries countdown metadata
     daemon._notify_osd(
-        "Confirm: close_window?",
+        "Close active window",
         icon="dialog-warning",
         kind="confirm",
-        subtitle="Left-click bar icon to approve · Right-click to reject",
+        subtitle="",
         duration_ms=600,
+        expires_at=1234567890.5,
+        confirmation_id="confirm-42",
     )
     snap2 = sub_q.get_nowait()
     toast2 = snap2["osd_toast"]
     assert toast2 is not None
     assert toast2["kind"] == "confirm"
     assert toast2["icon"] == "󰀦"
-    assert "Left-click" in toast2["subtitle"]
+    assert toast2["expires_at"] == 1234567890.5
+    assert toast2["confirmation_id"] == "confirm-42"
 
     # Wait for auto-clear task to dismiss the toast cleanly
     await asyncio.sleep(0.75)

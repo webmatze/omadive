@@ -113,7 +113,7 @@ BEAT_CARDS: tuple[BeatCardSpec, ...] = (
         start_event_key="beat3_start",
         eyebrow="03 / 05  ·  VISION, POINTER & SAFETY GATE",
         headline="See, Click & Gate Destructive Actions",
-        goal="Highlight & click GitHub Issues with Wayland virtual pointer, then safely reject closing the window.",
+        goal="Highlight & click GitHub Issues with Wayland virtual pointer, then cancel closing the window right in the OSD.",
         accent_rgb=(250, 179, 135),  # Peach / Orange
         duration_s=2.6,
     ),
@@ -122,7 +122,7 @@ BEAT_CARDS: tuple[BeatCardSpec, ...] = (
         start_event_key="beat4_start",
         eyebrow="04 / 05  ·  CODING-AGENT HANDOFF",
         headline="Talk Directly to Your Git Repo",
-        goal="Auto-detect the active repo, approve on the top bar & hand off the commit summary to Antigravity.",
+        goal="Auto-detect the active repo, click Approve in the OSD & hand off the commit summary to Antigravity.",
         accent_rgb=(166, 227, 161),  # Green
         duration_s=2.6,
     ),

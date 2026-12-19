@@ -47,12 +47,17 @@ Ui.BarWidget {
     property string overlayLabel: ""
     property string overlayKind: "click"
 
-    // Native multi-line click-through OSD toast state
+    // Native multi-line click-through OSD toast state (becomes interactive for Confirm dialogs)
     property bool osdVisible: false
     property string osdMessage: ""
     property string osdSubtitle: ""
     property string osdGlyph: "󰍬"
     property string osdKind: "info"
+    property double osdExpiresAt: 0
+    property double osdDurationSec: 30
+    property double osdRemainingSec: 0
+
+    readonly property bool osdIsConfirm: osdVisible && osdKind === "confirm"
 
     readonly property var hostScreen: (root.QsWindow && root.QsWindow.window && root.QsWindow.window.screen) ? root.QsWindow.window.screen : (root.screen ?? null)
     readonly property bool overlayMatchesScreen: !overlayMonitor || !hostScreen || !hostScreen.name || hostScreen.name === overlayMonitor
@@ -193,9 +198,25 @@ Ui.BarWidget {
                 root.osdSubtitle = payload.osd_toast.subtitle ? String(payload.osd_toast.subtitle) : "";
                 root.osdGlyph = payload.osd_toast.icon ? String(payload.osd_toast.icon) : "󰍬";
                 root.osdKind = payload.osd_toast.kind ? String(payload.osd_toast.kind) : "info";
+                var durMs = Number(payload.osd_toast.duration_ms || 30000);
+                root.osdDurationSec = Math.max(1, durMs / 1000.0);
+                var exp = Number(
+                    payload.osd_toast.expires_at !== undefined
+                        ? payload.osd_toast.expires_at
+                        : (payload.pending_confirmation && payload.pending_confirmation.expires_at !== undefined
+                            ? payload.pending_confirmation.expires_at
+                            : 0)
+                );
+                root.osdExpiresAt = exp;
+                if (exp > 0) {
+                    root.osdRemainingSec = Math.max(0, exp - (Date.now() / 1000.0));
+                } else {
+                    root.osdRemainingSec = root.osdDurationSec;
+                }
                 root.osdVisible = true;
             } else if (payload.osd_toast === null) {
                 root.osdVisible = false;
+                root.osdExpiresAt = 0;
             }
             if (root.popupOpen && (root.lastReply !== prevReply || root.lastAction !== prevAction)) {
                 root.refreshHistory();
@@ -905,7 +926,27 @@ Ui.BarWidget {
         }
     }
 
-    // Native Omadive multi-line click-through OSD toast (compact icon + wrapped readable text)
+    // Native Omadive multi-line OSD toast (click-through for info; interactive Approve/Cancel + countdown ring for confirmations)
+    Timer {
+        id: osdCountdownTimer
+        interval: 80
+        repeat: true
+        running: root.osdIsConfirm && root.osdExpiresAt > 0
+        onTriggered: {
+            root.osdRemainingSec = Math.max(0, root.osdExpiresAt - (Date.now() / 1000.0));
+            countdownRing.requestPaint();
+        }
+    }
+
+    Region {
+        id: osdEmptyMask
+    }
+
+    Region {
+        id: osdConfirmCardMask
+        item: osdCard
+    }
+
     PanelWindow {
         id: osdToastWindow
         screen: root.hostScreen
@@ -920,7 +961,16 @@ Ui.BarWidget {
             left: true
             right: true
         }
-        mask: Region {}
+        mask: root.osdIsConfirm ? osdConfirmCardMask : osdEmptyMask
+
+        readonly property int remainingSecsInt: Math.max(0, Math.ceil(root.osdRemainingSec))
+        readonly property string effectiveSubtitle: {
+            if (root.osdIsConfirm) {
+                var cd = "Cancels in " + remainingSecsInt + " s";
+                return root.osdSubtitle.length > 0 ? (root.osdSubtitle + "  ·  " + cd) : cd;
+            }
+            return root.osdSubtitle;
+        }
 
         TextMetrics {
             id: osdMsgMetrics
@@ -931,13 +981,18 @@ Ui.BarWidget {
         TextMetrics {
             id: osdSubMetrics
             font: osdSubText.font
-            text: root.osdSubtitle
+            text: osdToastWindow.effectiveSubtitle
         }
 
-        readonly property real maxTextWidth: Math.min(540, Math.max(280, (root.hostScreen ? root.hostScreen.width * 0.46 : 520) - 78))
+        readonly property real actionControlsWidth: root.osdIsConfirm ? (1 + 12 + cancelBtn.implicitWidth + 8 + approveBtn.implicitWidth + 12) : 0
+        readonly property real badgeWidth: root.osdIsConfirm ? 34 : 28
+        readonly property real maxTextWidth: Math.min(
+            root.osdIsConfirm ? 380 : 540,
+            Math.max(220, (root.hostScreen ? root.hostScreen.width * 0.56 : 560) - (badgeWidth + 44 + actionControlsWidth))
+        )
         readonly property real resolvedTextWidth: Math.min(
             maxTextWidth,
-            Math.max(120, Math.ceil(Math.max(osdMsgMetrics.advanceWidth, osdSubMetrics.advanceWidth)) + 4)
+            Math.max(120, Math.ceil(Math.max(osdMsgMetrics.advanceWidth, osdSubMetrics.advanceWidth)) + 6)
         )
 
         Rectangle {
@@ -946,14 +1001,14 @@ Ui.BarWidget {
             anchors.bottom: parent.bottom
             anchors.bottomMargin: 42
             width: resolvedCardWidth
-            height: osdContentRow.implicitHeight + 22
-            radius: 12
+            height: osdContentRow.implicitHeight + 20
+            radius: (root.osdIsConfirm && height <= 64) ? (height / 2) : 14
             color: root.surfaceBg
             border.color: (root.osdKind === "confirm" || root.osdKind === "error") ? root.osdAccent : root.borderCol
-            border.width: 1
+            border.width: root.osdIsConfirm ? 1.5 : 1
             opacity: root.osdVisible ? 1.0 : 0.0
 
-            readonly property real resolvedCardWidth: osdToastWindow.resolvedTextWidth + 28 + 12 + 28
+            readonly property real resolvedCardWidth: osdToastWindow.resolvedTextWidth + osdToastWindow.badgeWidth + 12 + osdToastWindow.actionControlsWidth + 32
 
             Behavior on opacity {
                 NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
@@ -962,13 +1017,67 @@ Ui.BarWidget {
             RowLayout {
                 id: osdContentRow
                 anchors.fill: parent
-                anchors.leftMargin: 14
-                anchors.rightMargin: 14
-                anchors.topMargin: 11
-                anchors.bottomMargin: 11
+                anchors.leftMargin: 16
+                anchors.rightMargin: 16
+                anchors.topMargin: 10
+                anchors.bottomMargin: 10
                 spacing: 12
 
+                // Circular countdown ring (for confirmations)
+                Item {
+                    visible: root.osdIsConfirm
+                    Layout.preferredWidth: 34
+                    Layout.preferredHeight: 34
+                    Layout.alignment: Qt.AlignVCenter
+
+                    Canvas {
+                        id: countdownRing
+                        anchors.fill: parent
+                        onPaint: {
+                            var ctx = getContext("2d");
+                            ctx.clearRect(0, 0, width, height);
+                            var cx = width / 2;
+                            var cy = height / 2;
+                            var r = (Math.min(width, height) / 2) - 2.5;
+                            var frac = root.osdDurationSec > 0 ? Math.max(0, Math.min(1, root.osdRemainingSec / root.osdDurationSec)) : 0;
+
+                            // Background track ring
+                            ctx.beginPath();
+                            ctx.arc(cx, cy, r, 0, Math.PI * 2, false);
+                            ctx.lineWidth = 2.6;
+                            ctx.strokeStyle = Qt.rgba(root.osdAccent.r, root.osdAccent.g, root.osdAccent.b, 0.22);
+                            ctx.stroke();
+
+                            // Active remaining arc (clockwise from 12 o'clock)
+                            if (frac > 0.005) {
+                                ctx.beginPath();
+                                ctx.arc(cx, cy, r, -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * frac), false);
+                                ctx.lineWidth = 2.6;
+                                ctx.lineCap = "round";
+                                ctx.strokeStyle = root.osdAccent;
+                                ctx.stroke();
+                            }
+                        }
+
+                        Connections {
+                            target: root
+                            function onOsdVisibleChanged() { countdownRing.requestPaint(); }
+                            function onOsdRemainingSecChanged() { countdownRing.requestPaint(); }
+                        }
+                    }
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: String(osdToastWindow.remainingSecsInt)
+                        color: root.textPrimary
+                        font.pixelSize: 12
+                        font.bold: true
+                    }
+                }
+
+                // Compact tinted icon pill (for normal info/success/error toasts)
                 Rectangle {
+                    visible: !root.osdIsConfirm
                     Layout.preferredWidth: 28
                     Layout.preferredHeight: 28
                     Layout.alignment: Qt.AlignTop
@@ -986,7 +1095,7 @@ Ui.BarWidget {
                 ColumnLayout {
                     Layout.fillWidth: true
                     Layout.alignment: Qt.AlignVCenter
-                    spacing: 3
+                    spacing: 2
 
                     Text {
                         id: osdMsgText
@@ -994,8 +1103,8 @@ Ui.BarWidget {
                         Layout.maximumWidth: osdToastWindow.maxTextWidth
                         text: root.osdMessage
                         color: root.textPrimary
-                        font.pixelSize: 13
-                        font.weight: Font.Medium
+                        font.pixelSize: root.osdIsConfirm ? 14 : 13
+                        font.weight: root.osdIsConfirm ? Font.DemiBold : Font.Medium
                         wrapMode: Text.WordWrap
                         maximumLineCount: 4
                         elide: Text.ElideRight
@@ -1004,16 +1113,87 @@ Ui.BarWidget {
 
                     Text {
                         id: osdSubText
-                        visible: root.osdSubtitle.length > 0
+                        visible: osdToastWindow.effectiveSubtitle.length > 0
                         Layout.preferredWidth: osdToastWindow.resolvedTextWidth
                         Layout.maximumWidth: osdToastWindow.maxTextWidth
-                        text: root.osdSubtitle
+                        text: osdToastWindow.effectiveSubtitle
                         color: root.textMuted
                         font.pixelSize: 11
                         wrapMode: Text.WordWrap
                         maximumLineCount: 2
                         elide: Text.ElideRight
                         lineHeight: 1.2
+                    }
+                }
+
+                // Vertical divider before action buttons
+                Rectangle {
+                    visible: root.osdIsConfirm
+                    Layout.preferredWidth: 1
+                    Layout.preferredHeight: 24
+                    Layout.alignment: Qt.AlignVCenter
+                    color: root.borderCol
+                }
+
+                // Cancel button (rejects confirmation)
+                Rectangle {
+                    id: cancelBtn
+                    visible: root.osdIsConfirm
+                    Layout.alignment: Qt.AlignVCenter
+                    implicitWidth: cancelBtnLabel.implicitWidth + 24
+                    implicitHeight: 30
+                    radius: 15
+                    color: cancelMouse.containsMouse ? Qt.rgba(root.textPrimary.r, root.textPrimary.g, root.textPrimary.b, 0.18) : root.surfaceAlt
+
+                    Text {
+                        id: cancelBtnLabel
+                        anchors.centerIn: parent
+                        text: "Cancel"
+                        color: root.textPrimary
+                        font.pixelSize: 12
+                        font.weight: Font.DemiBold
+                    }
+
+                    MouseArea {
+                        id: cancelMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (!rejectProcess.running) rejectProcess.running = true;
+                        }
+                    }
+                }
+
+                // Approve button (approves confirmation immediately)
+                Rectangle {
+                    id: approveBtn
+                    visible: root.osdIsConfirm
+                    Layout.alignment: Qt.AlignVCenter
+                    implicitWidth: approveBtnLabel.implicitWidth + 24
+                    implicitHeight: 30
+                    radius: 15
+                    color: approveMouse.containsMouse ? Qt.rgba(root.osdAccent.r, root.osdAccent.g, root.osdAccent.b, 0.30) : Qt.rgba(root.osdAccent.r, root.osdAccent.g, root.osdAccent.b, 0.16)
+                    border.color: Qt.rgba(root.osdAccent.r, root.osdAccent.g, root.osdAccent.b, 0.65)
+                    border.width: 1
+
+                    Text {
+                        id: approveBtnLabel
+                        anchors.centerIn: parent
+                        text: "Approve"
+                        color: root.osdAccent
+                        font.pixelSize: 12
+                        font.bold: true
+                    }
+
+                    MouseArea {
+                        id: approveMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (!confirmProcess.running) confirmProcess.running = true;
+                        }
                     }
                 }
             }

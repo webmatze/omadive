@@ -391,6 +391,7 @@ def render_demo(
     out_gif: Path | None,
     silent: bool = False,
     endcard_seconds: float = 3.2,
+    bar_zoom: bool = False,
 ) -> None:
     meta: dict[str, Any] = json.loads(timestamps_path.read_text(encoding="utf-8"))
     raw_video = Path(meta["raw_video"])
@@ -444,14 +445,15 @@ def render_demo(
             _render_voice_pill_png(pill_png, str(cue["text"]))
             live_overlays.append((pill_png, s, e))
 
-        # 4. Top-bar 2x zoom callout windows during Beat 2 & Beat 3 transitions
+        # 4. Optional top-bar 2x zoom callout windows (disabled by default to keep live scenes uncluttered)
         zoom_windows: list[tuple[float, float]] = []
-        if "b2_compound_start" in events and "b2_compound_done" in events:
-            zoom_windows.append((max(0.0, events["b2_compound_start"]), min(raw_dur, events["b2_compound_done"] + 0.8)))
-        if "b3_close_start" in events and "b3_reject_click" in events:
-            zoom_windows.append((max(0.0, events["b3_close_start"]), min(raw_dur, events["b3_reject_click"] + 1.0)))
-        if "b4_handoff_confirming" in events and "b4_approve_click" in events:
-            zoom_windows.append((max(0.0, events["b4_handoff_confirming"] - 0.3), min(raw_dur, events["b4_approve_click"] + 1.0)))
+        if bar_zoom:
+            if "b2_compound_start" in events and "b2_compound_done" in events:
+                zoom_windows.append((max(0.0, events["b2_compound_start"]), min(raw_dur, events["b2_compound_done"] + 0.8)))
+            if "b3_close_start" in events and "b3_reject_click" in events:
+                zoom_windows.append((max(0.0, events["b3_close_start"]), min(raw_dur, events["b3_reject_click"] + 1.0)))
+            if "b4_handoff_confirming" in events and "b4_approve_click" in events:
+                zoom_windows.append((max(0.0, events["b4_handoff_confirming"] - 0.3), min(raw_dur, events["b4_approve_click"] + 1.0)))
 
         # Build FFmpeg inputs:
         #   0: raw_video
@@ -655,6 +657,7 @@ def main() -> int:
     parser.add_argument("--out-gif", type=Path, default=DEFAULT_OUT_DIR / "omadive-demo-preview.gif")
     parser.add_argument("--no-gif", action="store_true", help="Skip preview GIF export.")
     parser.add_argument("--silent", action="store_true", help="Export muted MP4 without voice audio track.")
+    parser.add_argument("--bar-zoom", action="store_true", help="Enable optional 2x top-bar zoom callout overlay.")
     args = parser.parse_args()
 
     render_demo(
@@ -662,6 +665,7 @@ def main() -> int:
         out_mp4=args.out_mp4,
         out_gif=None if args.no_gif else args.out_gif,
         silent=args.silent,
+        bar_zoom=args.bar_zoom,
     )
     return 0
 

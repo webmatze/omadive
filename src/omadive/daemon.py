@@ -153,6 +153,33 @@ class OmadiveDaemon:
         self._osd_toast = None
         self._broadcast(self.snapshot())
 
+    @staticmethod
+    def _format_confirmation_summary(req: ConfirmationRequest) -> tuple[str, str]:
+        """Produce a concise human-readable `(title, subtitle)` pair for the interactive confirmation OSD."""
+        args = req.arguments or {}
+        tool = req.tool
+        if tool == "close_window":
+            target = str(args.get("query") or "").strip()
+            return (f"Close {target}" if target else "Close active window"), ""
+        if tool == "handoff_coding_task":
+            agent = str(args.get("agent") or "coding agent").strip()
+            directory = str(args.get("directory") or "").strip()
+            repo_name = Path(directory).name if directory else ""
+            task = " ".join(str(args.get("task") or "").split())
+            sub_parts = [p for p in (repo_name, task[:80]) if p]
+            return f"Hand off to {agent}", " · ".join(sub_parts)
+        if tool == "click_at":
+            label = str(args.get("label") or "").strip()
+            return (f"Click {label}" if label else "Click on screen"), ""
+        if tool == "drag_mouse":
+            label = str(args.get("label") or "").strip()
+            return (f"Drag {label}" if label else "Drag pointer"), ""
+        if tool == "run_vision_motor":
+            goal = " ".join(str(args.get("goal") or "").split())
+            return "Run vision-motor task", goal[:90]
+        pretty = tool.replace("_", " ").strip().capitalize()
+        return pretty, ""
+
     def _notify_osd(
         self,
         message: str,
@@ -161,17 +188,22 @@ class OmadiveDaemon:
         kind: str | None = None,
         subtitle: str = "",
         duration_ms: int | None = None,
+        expires_at: float | None = None,
+        confirmation_id: str = "",
     ) -> None:
         """Display a multi-line Quickshell toast via BarWidget.qml (falling back to `omarchy osd` if headless)."""
         clean = " ".join(message.strip().split())
-        if not self.config.safety.osd_feedback or not clean:
+        if not clean:
+            return
+        resolved_kind, glyph = self._resolve_osd_style(icon, kind)
+        if not self.config.safety.osd_feedback and resolved_kind != "confirm":
             return
         if self._osd_runner is not None:
-            with contextlib.suppress(Exception):
-                self._osd_runner(message, icon)
+            if self.config.safety.osd_feedback:
+                with contextlib.suppress(Exception):
+                    self._osd_runner(message, icon)
             return
 
-        resolved_kind, glyph = self._resolve_osd_style(icon, kind)
         if duration_ms is not None:
             resolved_ms = max(600, min(60000, int(duration_ms)))
         elif resolved_kind == "confirm":
@@ -191,6 +223,11 @@ class OmadiveDaemon:
             "kind": resolved_kind,
             "duration_ms": resolved_ms,
         }
+        if expires_at is not None:
+            toast_payload["expires_at"] = round(float(expires_at), 3)
+        if confirmation_id:
+            toast_payload["confirmation_id"] = confirmation_id
+
         self._osd_toast = toast_payload
         self._broadcast(self.snapshot())
 
@@ -213,7 +250,7 @@ class OmadiveDaemon:
             )
 
         # When the Omadive Quickshell BarWidget is subscribed, it renders the multi-line toast natively.
-        if self._subscribers:
+        if self._subscribers or not self.config.safety.osd_feedback:
             return
 
         # Headless / CLI-only fallback: invoke system `omarchy osd` with a valid short Nerd Font glyph.
@@ -454,23 +491,27 @@ class OmadiveDaemon:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[bool] = loop.create_future()
         self._confirm_future = future
+        expires_at = round(time.time() + req.timeout_seconds, 3)
         self._pending_confirmation = {
             "id": req.id,
             "tool": req.tool,
             "arguments": req.arguments,
             "risk": req.risk,
             "reason": req.reason,
-            "expires_at": round(time.time() + req.timeout_seconds, 3),
+            "expires_at": expires_at,
         }
         arg_preview = json.dumps(req.arguments, ensure_ascii=False) if req.arguments else ""
-        detail = f"Confirm {req.tool}{(' ' + arg_preview) if arg_preview else ''}? (Click bar or run omadive confirm)"
+        detail = f"Confirm {req.tool}{(' ' + arg_preview) if arg_preview else ''}? (Click OSD/bar or run omadive confirm)"
         self._set_state("confirming", detail=detail)
+        confirm_title, confirm_sub = self._format_confirmation_summary(req)
         self._notify_osd(
-            f"Confirm: {req.tool}?",
+            confirm_title,
             icon="dialog-warning",
             kind="confirm",
-            subtitle="Left-click bar icon to approve · Right-click to reject",
+            subtitle=confirm_sub,
             duration_ms=int(req.timeout_seconds * 1000),
+            expires_at=expires_at,
+            confirmation_id=req.id,
         )
 
         try:
