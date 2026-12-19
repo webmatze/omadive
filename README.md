@@ -271,6 +271,7 @@ enabled = true          # <30ms local pre-router (0 LLM tokens for common comman
 # endpoint = "auto"                            # Auto-discover running motor worker via `omarchy models status --json`
 transport = "auto"                             # "auto" | "websocket" | "mcp"
 model_hint = "dexter-1"                        # "dexter-1" | "valen-decision-1.5" | "auto"
+allow_keyboard = false                         # Keep false so worker type/key actions escalate to planner safety gates
 target_fps = 5.0
 max_steps = 40
 min_confidence = 0.35
@@ -287,7 +288,7 @@ actions = [
 
 > **Note on voice + fast-path:** Fast-path always runs on text commands (`omadive run`) and on voice commands whenever speech-to-text transcription runs first (`whisper-cli`, `sherpa-onnx`, `faster-whisper`, `openai-whisper`, or any non-Gemini LLM). In default Gemini native-audio mode (`provider = "gemini"` + `stt_provider = "auto"`), raw audio is sent directly to Gemini without local transcription; set `stt_provider = "whisper-cli"` (or `"sherpa-onnx"` / `"faster-whisper"`) under `[provider]` if you want local `<30ms` fast-path routing for voice even with Gemini as the fallback planner.
 >
-> **Environment overrides for local speech & vision-motor stack:** `OMADIVE_STT_PROVIDER`, `OMADIVE_SHERPA_MODEL`, `OMADIVE_FASTER_WHISPER_MODEL`, `OMADIVE_VAD_BACKEND`, `OMADIVE_VAD_THRESHOLD`, `OMADIVE_WAKE_WORD`, `OMADIVE_WAKE_WORD_MODELS`, `OMADIVE_WAKE_WORD_THRESHOLD`, `OMADIVE_WAKE_WORD_WINDOW_SECONDS`, `OMADIVE_MOTOR_ENDPOINT`, `OMADIVE_MOTOR_TRANSPORT`, `OMADIVE_MOTOR_MODEL`, `OMADIVE_MOTOR_FPS`, `OMADIVE_MOTOR_MAX_STEPS`, `OMADIVE_MOTOR_MIN_CONFIDENCE`.
+> **Environment overrides for local speech & vision-motor stack:** `OMADIVE_STT_PROVIDER`, `OMADIVE_SHERPA_MODEL`, `OMADIVE_FASTER_WHISPER_MODEL`, `OMADIVE_VAD_BACKEND`, `OMADIVE_VAD_THRESHOLD`, `OMADIVE_WAKE_WORD`, `OMADIVE_WAKE_WORD_MODELS`, `OMADIVE_WAKE_WORD_THRESHOLD`, `OMADIVE_WAKE_WORD_WINDOW_SECONDS`, `OMADIVE_MOTOR_ENDPOINT`, `OMADIVE_MOTOR_TRANSPORT`, `OMADIVE_MOTOR_MODEL`, `OMADIVE_MOTOR_FPS`, `OMADIVE_MOTOR_MAX_STEPS`, `OMADIVE_MOTOR_MIN_CONFIDENCE`, `OMADIVE_MOTOR_ALLOW_KEYBOARD`.
 
 ### One-Command Setup & Packaging
 

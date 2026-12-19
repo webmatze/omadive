@@ -17,6 +17,7 @@ import os
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
@@ -260,13 +261,22 @@ def parse_motor_action(raw: dict[str, Any]) -> MotorStepAction:
         raw_end_x, raw_end_y = data["to"][0], data["to"][1]
 
     # Auto-detect 0..1 floats when no coordinate exceeds 1.0 and at least one is fractional (e.g. 0.42)
+    # or a full-frame unit bbox [0, 0, 1, 1] is provided.
     sample_nums = [
         float(v)
         for v in (raw_x, raw_y, raw_end_x, raw_end_y, *(bbox_vals or []))
         if v is not None
     ]
-    inferred_unit = bool(sample_nums) and all(0.0 <= v <= 1.0 for v in sample_nums) and any(
-        0.0 < v < 1.0 for v in sample_nums
+    if any(not math.isfinite(v) for v in sample_nums):
+        raise ValueError("Vision-motor worker returned non-finite coordinate value.")
+    unit_bbox_full = (
+        bbox_vals is not None
+        and all(0.0 <= v <= 1.0 for v in bbox_vals)
+        and min(bbox_vals) == 0.0
+        and max(bbox_vals) == 1.0
+    )
+    inferred_unit = bool(sample_nums) and all(0.0 <= v <= 1.0 for v in sample_nums) and (
+        any(0.0 < v < 1.0 for v in sample_nums) or unit_bbox_full
     )
     unit_scale = explicit_unit or inferred_unit
 
@@ -292,10 +302,22 @@ def parse_motor_action(raw: dict[str, Any]) -> MotorStepAction:
         button = "left"
 
     conf_raw = data.get("confidence", data.get("score"))
-    confidence = float(conf_raw) if conf_raw is not None else None
+    confidence: float | None = None
+    if conf_raw is not None:
+        confidence = float(conf_raw)
+        if not math.isfinite(confidence):
+            raise ValueError(f"Vision-motor worker returned non-finite confidence: {conf_raw!r}")
 
     scroll_y = int(data.get("scroll_y", data.get("vertical", data.get("dy", 0))) or 0)
     scroll_x = int(data.get("scroll_x", data.get("horizontal", data.get("dx", 0))) or 0)
+
+    raw_key = data.get("key")
+    if raw_key is None:
+        raw_key = data.get("keys")
+    if isinstance(raw_key, (list, tuple)):
+        key_str = "+".join(str(tok).strip() for tok in raw_key if str(tok).strip())
+    else:
+        key_str = str(raw_key or "")
 
     return MotorStepAction(
         action=action,
@@ -307,7 +329,7 @@ def parse_motor_action(raw: dict[str, Any]) -> MotorStepAction:
         scroll_x=scroll_x,
         scroll_y=scroll_y,
         text=str(data.get("text") or ""),
-        key=str(data.get("key") or data.get("keys") or ""),
+        key=key_str,
         confidence=confidence,
         reason=str(data.get("reason") or data.get("message") or ""),
         bbox=bbox,
@@ -494,7 +516,8 @@ class MCPVisionMotorClient(VisionMotorClient):
         self.api_key = api_key
         self.timeout_seconds = max(1.0, float(timeout_seconds))
         self._tool_caller = tool_caller
-        self._stack: contextlib.AsyncExitStack | None = None
+        self._owner_task: asyncio.Task[None] | None = None
+        self._close_event: asyncio.Event | None = None
         self._session: Any | None = None
         self._task: str = ""
         self._region: dict[str, Any] = {}
@@ -515,33 +538,58 @@ class MCPVisionMotorClient(VisionMotorClient):
 
         from mcp.client.session import ClientSession
 
-        stack = contextlib.AsyncExitStack()
+        loop = asyncio.get_running_loop()
+        ready: asyncio.Future[Any] = loop.create_future()
+        close_event = asyncio.Event()
+
+        async def _session_owner() -> None:
+            # Enter and exit the AsyncExitStack strictly inside this dedicated task so anyio
+            # cancel scopes are never closed from a different task.
+            async with contextlib.AsyncExitStack() as stack:
+                try:
+                    if self.endpoint.lower().startswith("stdio:"):
+                        from mcp.client.stdio import StdioServerParameters, stdio_client
+
+                        cmdline = self.endpoint[len("stdio:") :].strip()
+                        argv = shlex.split(cmdline)
+                        if not argv:
+                            raise ValueError("MCP stdio motor endpoint requires a command after 'stdio:'.")
+                        params = StdioServerParameters(command=argv[0], args=argv[1:])
+                        streams = await stack.enter_async_context(stdio_client(params))
+                    else:
+                        from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+                        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
+                        http_client = await stack.enter_async_context(create_mcp_http_client(headers=headers))
+                        streams = await stack.enter_async_context(
+                            streamable_http_client(self.endpoint, http_client=http_client)
+                        )
+
+                    read_stream, write_stream = streams[0], streams[1]
+                    session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
+                    await session.initialize()
+                except BaseException as exc:
+                    if not ready.done():
+                        ready.set_exception(exc)
+                    return
+                if not ready.done():
+                    ready.set_result(session)
+                await close_event.wait()
+
+        owner_task = asyncio.create_task(_session_owner(), name="omadive-mcp-motor-owner")
+        self._owner_task = owner_task
+        self._close_event = close_event
         try:
-            if self.endpoint.lower().startswith("stdio:"):
-                from mcp.client.stdio import StdioServerParameters, stdio_client
-
-                cmdline = self.endpoint[len("stdio:") :].strip()
-                argv = shlex.split(cmdline)
-                if not argv:
-                    raise ValueError("MCP stdio motor endpoint requires a command after 'stdio:'.")
-                params = StdioServerParameters(command=argv[0], args=argv[1:])
-                streams = await stack.enter_async_context(stdio_client(params))
-            else:
-                from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
-
-                headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else None
-                http_client = await stack.enter_async_context(create_mcp_http_client(headers=headers))
-                streams = await stack.enter_async_context(
-                    streamable_http_client(self.endpoint, http_client=http_client)
-                )
-
-            read_stream, write_stream = streams[0], streams[1]
-            session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
-            await asyncio.wait_for(session.initialize(), timeout=self.timeout_seconds)
-            self._stack = stack
-            self._session = session
-        except Exception:
-            await stack.aclose()
+            self._session = await asyncio.wait_for(ready, timeout=self.timeout_seconds)
+        except BaseException:
+            close_event.set()
+            if not owner_task.done():
+                owner_task.cancel()
+            with contextlib.suppress(BaseException):
+                await owner_task
+            self._owner_task = None
+            self._close_event = None
+            self._session = None
             raise
 
     @staticmethod
@@ -610,11 +658,21 @@ class MCPVisionMotorClient(VisionMotorClient):
             return
         self._closed = True
         self._session = None
-        stack = self._stack
-        self._stack = None
-        if stack is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(stack.aclose(), timeout=2.0)
+        close_event = self._close_event
+        owner_task = self._owner_task
+        self._close_event = None
+        self._owner_task = None
+        if close_event is not None:
+            close_event.set()
+        if owner_task is not None:
+            try:
+                await asyncio.wait_for(owner_task, timeout=2.0)
+            except TimeoutError:
+                owner_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await owner_task
+            except Exception:
+                pass
 
 
 def _is_omarchy_model_running(info: dict[str, Any]) -> bool:
@@ -830,15 +888,16 @@ class VisionMotorRunner:
         self._type_text = text_typer or type_text
         self._press_key = key_presser or press_keys
 
-    async def _check_takeover(self, expected: tuple[int, int] | None) -> tuple[bool, int]:
+    async def _check_takeover(self, expected: tuple[int, int] | None) -> tuple[bool, int, bool]:
+        """Return `(took_over, distance_px, read_ok)` comparing live cursor against `expected`."""
         if expected is None:
-            return False, 0
+            return False, 0, True
         try:
             cur = await self._get_cursor()
         except Exception:
-            return False, 0
+            return False, 0, False
         dist = math.hypot(int(cur["x"]) - expected[0], int(cur["y"]) - expected[1])
-        return dist > TAKEOVER_THRESHOLD_PX, int(dist)
+        return dist > TAKEOVER_THRESHOLD_PX, int(dist), True
 
     async def _cursor_norm_in_region(self, region: CaptureRegion) -> tuple[int, int] | None:
         try:
@@ -866,6 +925,10 @@ class VisionMotorRunner:
                 abort_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await abort_task
+            if not action_task.done():
+                action_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await action_task
 
     async def run(
         self,
@@ -902,9 +965,12 @@ class VisionMotorRunner:
         _active_abort_events.add(ev)
 
         held_buttons: set[str] = set()
+        pointer_lock = threading.Lock()
+        pointer_closed = False
         vp: WaylandVirtualPointer | None = None
         use_ydotool_fallback = False
         expected_cursor: tuple[int, int] | None = None
+        cursor_read_failures = 0
         executed_actions: list[dict[str, Any]] = []
         session_started = False
         end_reason = "completed"
@@ -914,17 +980,42 @@ class VisionMotorRunner:
             p.connect()
             return p
 
-        def _release_all_sync(pointer: WaylandVirtualPointer | None, buttons: set[str]) -> None:
-            if pointer is not None:
-                for btn in list(buttons):
+        def _release_all_sync() -> None:
+            nonlocal pointer_closed
+            with pointer_lock:
+                pointer_closed = True
+                if vp is not None:
+                    for btn in list(held_buttons):
+                        with contextlib.suppress(Exception):
+                            vp.button_release(btn)
                     with contextlib.suppress(Exception):
-                        pointer.button_release(btn)
-                with contextlib.suppress(Exception):
-                    pointer.close()
-            buttons.clear()
+                        vp.close()
+                held_buttons.clear()
+
+        def _pointer_call(fn: Callable[[WaylandVirtualPointer], Any], *, track_press: str | None = None, track_release: str | None = None) -> bool:
+            with pointer_lock:
+                if pointer_closed or vp is None:
+                    return False
+                if track_press is not None:
+                    held_buttons.add(track_press)
+                try:
+                    fn(vp)
+                except Exception:
+                    if track_press is not None:
+                        held_buttons.discard(track_press)
+                    raise
+                if track_release is not None:
+                    held_buttons.discard(track_release)
+                return True
 
         try:
             if not is_preview:
+                # Seed physical takeover baseline immediately so mouse movement during step 1 is caught
+                try:
+                    init_cur = await self._get_cursor()
+                    expected_cursor = (int(init_cur["x"]), int(init_cur["y"]))
+                except Exception:
+                    expected_cursor = None
                 try:
                     vp = await asyncio.to_thread(_open_pointer_sync)
                 except (RuntimeError, OSError):
@@ -976,7 +1067,15 @@ class VisionMotorRunner:
 
                 # Enforce physical mouse takeover guard before capturing/actuating next step
                 if not is_preview:
-                    took_over, dist = await self._check_takeover(expected_cursor)
+                    took_over, dist, read_ok = await self._check_takeover(expected_cursor)
+                    if not read_ok:
+                        cursor_read_failures += 1
+                        if cursor_read_failures >= 3:
+                            raise PhysicalTakeoverError(
+                                "Vision-motor aborted: cursor position unavailable (takeover guard cannot verify safety)."
+                            )
+                    else:
+                        cursor_read_failures = 0
                     if took_over:
                         end_reason = "physical_takeover"
                         return MotorRunResult(
@@ -1049,9 +1148,37 @@ class VisionMotorRunner:
                         actions=executed_actions,
                     )
 
+                # Block worker keyboard injection unless explicitly opted in via motor.allow_keyboard
+                if step_action.action in {"type", "key"} and not self.motor_cfg.allow_keyboard:
+                    executed_actions.append(step_action.to_summary())
+                    end_reason = "abstained"
+                    return MotorRunResult(
+                        completed=False,
+                        abstained=True,
+                        preview_only=is_preview,
+                        steps=step,
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        reason=(
+                            f"Vision-motor worker requested keyboard action '{step_action.action}', which is disabled "
+                            "by default (motor.allow_keyboard = false); escalating to planner safety gates."
+                        ),
+                        endpoint=self.client.endpoint,
+                        transport=self.client.transport_name,
+                        region=region.to_dict(),
+                        actions=executed_actions,
+                    )
+
                 # Re-check takeover right before physically actuating (in case user moved mouse during inference)
                 if not is_preview:
-                    took_over, dist = await self._check_takeover(expected_cursor)
+                    took_over, dist, read_ok = await self._check_takeover(expected_cursor)
+                    if not read_ok:
+                        cursor_read_failures += 1
+                        if cursor_read_failures >= 3:
+                            raise PhysicalTakeoverError(
+                                "Vision-motor aborted: cursor position unavailable (takeover guard cannot verify safety)."
+                            )
+                    else:
+                        cursor_read_failures = 0
                     if took_over:
                         end_reason = "physical_takeover"
                         return MotorRunResult(
@@ -1072,14 +1199,29 @@ class VisionMotorRunner:
                     region=region,
                     monitors=monitors,
                     bounds=bounds,
-                    vp=vp,
+                    pointer_call=_pointer_call,
+                    has_vp=(vp is not None),
                     use_ydotool=use_ydotool_fallback,
-                    held_buttons=held_buttons,
                     expected_cursor=expected_cursor,
                     preview_only=is_preview,
                     abort_event=ev,
                 )
                 executed_actions.append(step_action.to_summary())
+
+                # In --show / preview-only mode, nothing actuates so stop after rendering the first actionable step
+                if is_preview and step_action.action != "wait":
+                    end_reason = "preview"
+                    return MotorRunResult(
+                        completed=True,
+                        preview_only=True,
+                        steps=step,
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                        reason=f"Preview highlighted planned motor action '{step_action.action}' without executing.",
+                        endpoint=self.client.endpoint,
+                        transport=self.client.transport_name,
+                        region=region.to_dict(),
+                        actions=executed_actions,
+                    )
 
                 elapsed = time.monotonic() - loop_start
                 sleep_for = step_interval - elapsed
@@ -1115,7 +1257,10 @@ class VisionMotorRunner:
             )
         except asyncio.CancelledError:
             end_reason = "aborted"
-            if ev.is_set():
+            current = asyncio.current_task()
+            # Re-raise if the outer task itself was cancelled (e.g. daemon abort_current_action) so the
+            # agent loop stops immediately instead of continuing with another LLM round.
+            if ev.is_set() and (current is None or current.cancelling() == 0):
                 return MotorRunResult(
                     completed=False,
                     aborted=True,
@@ -1131,8 +1276,8 @@ class VisionMotorRunner:
             raise
         finally:
             _active_abort_events.discard(ev)
-            # ALWAYS release every held mouse button synchronously so task cancellation can never leave a button stuck!
-            _release_all_sync(vp, held_buttons)
+            # ALWAYS serialize button release & pointer close under pointer_lock so no thread can press after close!
+            _release_all_sync()
             if session_started:
                 with contextlib.suppress(Exception, asyncio.CancelledError):
                     await self.client.end_session(reason=end_reason)
@@ -1144,9 +1289,9 @@ class VisionMotorRunner:
         region: CaptureRegion,
         monitors: list[dict[str, Any]],
         bounds: tuple[int, int, int, int],
-        vp: WaylandVirtualPointer | None,
+        pointer_call: Callable[..., bool],
+        has_vp: bool,
         use_ydotool: bool,
-        held_buttons: set[str],
         expected_cursor: tuple[int, int] | None,
         preview_only: bool,
         abort_event: asyncio.Event,
@@ -1158,38 +1303,38 @@ class VisionMotorRunner:
         target_logical: tuple[int, int] | None = None
         if step.x is not None and step.y is not None:
             target_logical = region.norm_to_logical(step.x, step.y)
-            mon_name, local_x, local_y = resolve_monitor_local_point(target_logical[0], target_logical[1], monitors)
-            box_w = 0
-            box_h = 0
-            kind = "preview" if preview_only else "click"
-            if step.bbox is not None:
-                bx1, by1 = region.norm_to_logical(step.bbox[0], step.bbox[1])
-                bx2, by2 = region.norm_to_logical(step.bbox[2], step.bbox[3])
-                box_w = max(8, abs(bx2 - bx1))
-                box_h = max(8, abs(by2 - by1))
-                kind = "preview" if preview_only else "box"
-            await self._emit_overlay(
-                OverlayTarget(
-                    x=target_logical[0],
-                    y=target_logical[1],
-                    local_x=local_x,
-                    local_y=local_y,
-                    monitor=mon_name,
-                    width=box_w,
-                    height=box_h,
-                    label=f"Motor: {act}",
-                    kind=kind,
-                    duration_ms=700,
+            # Emit visual overlay only in preview mode so live high-FPS frames sent to the worker stay unoccluded
+            if preview_only:
+                mon_name, local_x, local_y = resolve_monitor_local_point(target_logical[0], target_logical[1], monitors)
+                box_w = 0
+                box_h = 0
+                if step.bbox is not None:
+                    bx1, by1 = region.norm_to_logical(step.bbox[0], step.bbox[1])
+                    bx2, by2 = region.norm_to_logical(step.bbox[2], step.bbox[3])
+                    box_w = max(8, abs(bx2 - bx1))
+                    box_h = max(8, abs(by2 - by1))
+                await self._emit_overlay(
+                    OverlayTarget(
+                        x=target_logical[0],
+                        y=target_logical[1],
+                        local_x=local_x,
+                        local_y=local_y,
+                        monitor=mon_name,
+                        width=box_w,
+                        height=box_h,
+                        label=f"Motor: {act}",
+                        kind="preview",
+                        duration_ms=1800,
+                    )
                 )
-            )
 
         if preview_only:
             return expected_cursor
 
         async def _move_to(lx: int, ly: int) -> tuple[int, int]:
             vx, vy, x_ext, y_ext = _to_virtual_pointer_coords(lx, ly, bounds)
-            if vp is not None:
-                await asyncio.to_thread(vp.move_absolute, vx, vy, x_ext, y_ext)
+            if has_vp:
+                await asyncio.to_thread(pointer_call, lambda p: p.move_absolute(vx, vy, x_ext, y_ext))
             elif use_ydotool:
                 await _fallback_ydotool_move(lx, ly)
             return lx, ly
@@ -1204,15 +1349,15 @@ class VisionMotorRunner:
             clicks = 2 if act == "double_click" else 1
             if target_logical is not None:
                 expected_cursor = await _move_to(*target_logical)
-            if vp is not None:
+            if has_vp:
                 def _do_clicks() -> None:
                     for i in range(clicks):
-                        vp.button_press(btn)
-                        held_buttons.add(btn)
+                        if not pointer_call(lambda p: p.button_press(btn), track_press=btn):
+                            return
                         try:
-                            vp.button_release(btn)
-                        finally:
-                            held_buttons.discard(btn)
+                            pointer_call(lambda p: p.button_release(btn), track_release=btn)
+                        except Exception:
+                            raise
                         if i + 1 < clicks:
                             time.sleep(0.05)
 
@@ -1224,36 +1369,41 @@ class VisionMotorRunner:
         if act == "press":
             if target_logical is not None:
                 expected_cursor = await _move_to(*target_logical)
-            if vp is None:
+            if not has_vp:
                 raise RuntimeError("Continuous button press requires Wayland zwlr_virtual_pointer_v1.")
-            await asyncio.to_thread(vp.button_press, step.button)
-            held_buttons.add(step.button)
+            await asyncio.to_thread(pointer_call, lambda p: p.button_press(step.button), track_press=step.button)
             return expected_cursor
 
         if act == "release":
             if target_logical is not None:
                 expected_cursor = await _move_to(*target_logical)
-            if vp is None:
+            if not has_vp:
                 raise RuntimeError("Continuous button release requires Wayland zwlr_virtual_pointer_v1.")
-            await asyncio.to_thread(vp.button_release, step.button)
-            held_buttons.discard(step.button)
+            await asyncio.to_thread(pointer_call, lambda p: p.button_release(step.button), track_release=step.button)
             return expected_cursor
 
         if act == "drag":
             if target_logical is None or step.end_x is None or step.end_y is None:
                 return expected_cursor
-            if vp is None:
+            if not has_vp:
                 raise RuntimeError("Continuous drag requires Wayland zwlr_virtual_pointer_v1.")
             end_logical = region.norm_to_logical(step.end_x, step.end_y)
             expected_cursor = await _move_to(*target_logical)
-            await asyncio.to_thread(vp.button_press, step.button)
-            held_buttons.add(step.button)
             try:
+                pressed = await asyncio.to_thread(
+                    pointer_call, lambda p: p.button_press(step.button), track_press=step.button
+                )
+                if not pressed:
+                    return expected_cursor
                 steps = 6
                 for i in range(1, steps + 1):
                     if abort_event.is_set():
                         raise asyncio.CancelledError("Vision-motor drag aborted via kill-switch.")
-                    took_over, dist = await self._check_takeover(expected_cursor)
+                    took_over, dist, read_ok = await self._check_takeover(expected_cursor)
+                    if not read_ok:
+                        raise PhysicalTakeoverError(
+                            "Vision-motor drag aborted: cursor position unavailable."
+                        )
                     if took_over:
                         raise PhysicalTakeoverError(
                             f"Vision-motor drag aborted: physical mouse takeover detected (moved {dist}px)."
@@ -1265,15 +1415,16 @@ class VisionMotorRunner:
                     await asyncio.sleep(0.015)
             finally:
                 with contextlib.suppress(Exception):
-                    vp.button_release(step.button)
-                held_buttons.discard(step.button)
+                    pointer_call(lambda p: p.button_release(step.button), track_release=step.button)
             return expected_cursor
 
         if act == "scroll":
             if target_logical is not None:
                 expected_cursor = await _move_to(*target_logical)
-            if vp is not None:
-                await asyncio.to_thread(vp.scroll, vertical=step.scroll_y, horizontal=step.scroll_x)
+            if has_vp:
+                await asyncio.to_thread(
+                    pointer_call, lambda p: p.scroll(vertical=step.scroll_y, horizontal=step.scroll_x)
+                )
             elif use_ydotool:
                 await _fallback_ydotool_scroll(step.scroll_y, step.scroll_x)
             return expected_cursor

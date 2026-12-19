@@ -215,7 +215,7 @@ class MotorConfig(BaseModel):
     model_hint: str = "dexter-1"
     mcp_tool_name: str = "motor_step"
     api_key_env: str | None = None
-    capture_backend: Literal["auto", "grim", "pipewire"] = "auto"
+    allow_keyboard: bool = False
     target_fps: float = 5.0
     max_steps: int = 40
     max_duration_seconds: float = 20.0
@@ -429,5 +429,7 @@ def load_config(config_path: Path | None = None) -> OmadiveConfig:
         cfg.motor.max_steps = max(1, int(env_motor_steps.strip()))
     if env_motor_conf := os.environ.get("OMADIVE_MOTOR_MIN_CONFIDENCE"):
         cfg.motor.min_confidence = float(env_motor_conf.strip())
+    if env_motor_kb := os.environ.get("OMADIVE_MOTOR_ALLOW_KEYBOARD"):
+        cfg.motor.allow_keyboard = _parse_bool_env(env_motor_kb)
 
     return cfg

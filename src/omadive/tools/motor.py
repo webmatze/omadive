@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from omadive.config import MotorConfig
-from omadive.motor import VisionMotorRunner, create_vision_motor_client
 from omadive.tools.registry import ToolRegistry, ToolRisk
 
 _default_motor_config: MotorConfig = MotorConfig()
@@ -37,8 +37,12 @@ async def run_vision_motor(
     if norm_scope not in {"active_window", "monitor", "full"}:
         raise ValueError("scope must be one of: active_window, monitor, full")
 
+    # Lazy import avoids circular dependency when importing `omadive.motor` or `omadive.doctor` standalone
+    from omadive.motor import VisionMotorRunner, create_vision_motor_client
+
     cfg = _default_motor_config
-    client = create_vision_motor_client(cfg)
+    # Offload endpoint creation/auto-discovery (`omarchy models status`) off the asyncio event loop
+    client = await asyncio.to_thread(create_vision_motor_client, cfg)
     runner = VisionMotorRunner(client, motor_cfg=cfg)
     result = await runner.run(
         clean_task,

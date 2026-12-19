@@ -129,6 +129,21 @@ def test_parse_motor_action_supports_dexter_and_valen_bbox_schemas() -> None:
     assert abst.action == "abstain"
     assert "ambiguous" in abst.reason
 
+    # Full-frame unit bbox [0, 0, 1, 1] normalizes to 0..1000 and keys list joins with '+'
+    full_bbox = parse_motor_action({"decision": "click", "bbox": [0, 0, 1, 1]})
+    assert full_bbox.bbox == pytest.approx((0.0, 0.0, 1000.0, 1000.0))
+    assert (full_bbox.x, full_bbox.y) == pytest.approx((500.0, 500.0))
+
+    key_list = parse_motor_action({"action": "hotkey", "keys": ["ctrl", "shift", "t"]})
+    assert key_list.action == "key"
+    assert key_list.key == "ctrl+shift+t"
+
+    # Non-finite confidence and coordinates must be rejected
+    with pytest.raises(ValueError, match="non-finite confidence"):
+        parse_motor_action({"action": "click", "x": 500, "y": 500, "confidence": float("nan")})
+    with pytest.raises(ValueError, match="non-finite coordinate"):
+        parse_motor_action({"action": "move", "x": float("inf"), "y": 500})
+
     with pytest.raises(ValueError, match="Unsupported vision-motor action"):
         parse_motor_action({"action": "teleport"})
 
@@ -222,12 +237,13 @@ async def test_websocket_vision_motor_end_to_end_slider_drag(monkeypatch: pytest
     assert base64.b64decode(frame_msgs[0]["image_base64"]).startswith(b"\xff\xd8")
     assert received_messages[-1] == {"type": "stop", "reason": "completed"}
 
-    # Verify virtual pointer pressed, moved, released, and closed cleanly with no stuck buttons
+    # Verify virtual pointer pressed, moved, released, and closed cleanly with no stuck buttons,
+    # and live runs skip visual overlays so captured frames stay unoccluded.
     assert pointer.held == set()
     assert pointer.closed is True
     assert ("press", "left") in pointer.events
     assert ("release", "left") in pointer.events
-    assert len(overlays) == 3
+    assert overlays == []
 
 
 # ---------------------------------------------------------------------------
@@ -327,11 +343,8 @@ async def test_mcp_streamable_http_vision_motor_end_to_end_with_valen_bbox() -> 
     assert result.steps == 2
     assert len(mcp_calls) == 2
     assert mcp_calls[0]["model_hint"] == "valen-decision-1.5"
-    # Bounding box [0.4, 0.2, 0.6, 0.4] on 1000x500 window -> width ~200, height ~100, center (600, 200)
-    assert len(overlays) == 1
-    assert overlays[0].kind == "box"
-    assert overlays[0].width >= 190
-    assert overlays[0].height >= 95
+    # Live run skips overlays to avoid occluding frames; virtual pointer clicked and released cleanly
+    assert overlays == []
     assert ("press", "left") in pointer.events
     assert ("release", "left") in pointer.events
     assert pointer.held == set()
@@ -342,7 +355,7 @@ async def test_mcp_streamable_http_vision_motor_end_to_end_with_valen_bbox() -> 
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_physical_mouse_takeover_aborts_motor_and_releases_held_button() -> None:
+async def test_physical_mouse_takeover_detected_before_first_move_and_releases_held_button() -> None:
     ended_reasons: list[str] = []
 
     class _HoldingClient(VisionMotorClient):
@@ -364,11 +377,8 @@ async def test_physical_mouse_takeover_aborts_motor_and_releases_held_button() -
 
     cursor = {"x": 300, "y": 300}
     pointer = _FakeVirtualPointer(cursor)
-    cursor_reads = 0
 
     async def shifting_cursor() -> dict[str, Any]:
-        nonlocal cursor_reads
-        cursor_reads += 1
         # After step 1 presses & moves the cursor, simulate the user physically grabbing the mouse!
         if ("press", "left") in pointer.events:
             return {"x": cursor["x"] + 180, "y": cursor["y"] + 40}
@@ -394,10 +404,34 @@ async def test_physical_mouse_takeover_aborts_motor_and_releases_held_button() -
     assert pointer.closed is True
     assert ended_reasons == ["physical_takeover"]
 
+    # Also verify takeover during step 1 inference (BEFORE the worker ever issued a move!)
+    step1_cursor = {"x": 100, "y": 100}
+    pointer_step1 = _FakeVirtualPointer(step1_cursor)
+
+    async def step1_move_during_infer(_name: str, _args: dict[str, Any]) -> dict[str, Any]:
+        # User moves mouse physically while step 1 inference is running
+        step1_cursor["x"] = 350
+        return {"action": "click", "x": 500, "y": 500, "confidence": 0.95}
+
+    runner_step1 = VisionMotorRunner(
+        MCPVisionMotorClient("http://127.0.0.1:8767/mcp", tool_caller=step1_move_during_infer),
+        motor_cfg=MotorConfig(target_fps=30.0, max_steps=5),
+        frame_capturer=lambda _r, _w: asyncio.sleep(0, result=(b"jpg", "image/jpeg")),
+        pointer_factory=lambda: pointer_step1,  # type: ignore[arg-type]
+        cursor_getter=lambda: asyncio.sleep(0, result=dict(step1_cursor)),
+        monitors_getter=lambda: asyncio.sleep(0, result=_sample_monitors()),
+        region_resolver=lambda _s: asyncio.sleep(0, result=_sample_region()),
+        overlay_emitter=lambda _t: asyncio.sleep(0),
+    )
+    res_step1 = await runner_step1.run("Click button")
+    assert res_step1.takeover is True
+    assert ("press", "left") not in pointer_step1.events
+
 
 @pytest.mark.asyncio
-async def test_kill_switch_abort_halts_mid_inference_and_releases_held_button(tmp_path: Any) -> None:
+async def test_kill_switch_abort_reraises_outer_cancel_cancels_inflight_and_releases_buttons(tmp_path: Any) -> None:
     step2_started = asyncio.Event()
+    step2_cancelled = False
 
     class _SlowClient(VisionMotorClient):
         transport_name = "mock"
@@ -409,10 +443,15 @@ async def test_kill_switch_abort_halts_mid_inference_and_releases_held_button(tm
         async def next_action(
             self, frame_bytes: bytes, *, mime_type: str, step: int, cursor_norm: tuple[int, int] | None = None
         ) -> MotorStepAction:
+            nonlocal step2_cancelled
             if step == 1:
                 return MotorStepAction(action="press", x=300.0, y=500.0, button="left", confidence=0.95)
             step2_started.set()
-            await asyncio.sleep(10.0)
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                step2_cancelled = True
+                raise
             return MotorStepAction(action="done")
 
         async def end_session(self, reason: str = "completed") -> None:
@@ -431,18 +470,27 @@ async def test_kill_switch_abort_halts_mid_inference_and_releases_held_button(tm
         overlay_emitter=lambda _t: asyncio.sleep(0),
     )
 
-    run_task = asyncio.create_task(runner.run("Slow remote drag"))
-    await asyncio.wait_for(step2_started.wait(), timeout=2.0)
+    # Simulate daemon's real abort path: _active_run_task is running AND daemon calls abort_current_action()
+    # (which sets the abort event AND cancels _active_run_task). Outer CancelledError MUST propagate!
+    after_run_executed = False
 
-    # Triggering daemon abort kill-switch immediately halts the active vision-motor worker
+    async def agent_like_wrapper() -> None:
+        nonlocal after_run_executed
+        await runner.run("Slow remote drag")
+        after_run_executed = True
+
     daemon = OmadiveDaemon(
         OmadiveConfig(socket_path=tmp_path / "abort.sock", safety=SafetyConfig(osd_feedback=False, audit_log=False))
     )
+    active_task = asyncio.create_task(agent_like_wrapper())
+    daemon._active_run_task = active_task
+
+    await asyncio.wait_for(step2_started.wait(), timeout=2.0)
     await daemon.abort_current_action()
 
-    res = await asyncio.wait_for(run_task, timeout=1.0)
-    assert res.aborted is True
-    assert res.completed is False
+    assert active_task.cancelled() is True
+    assert after_run_executed is False  # Agent loop MUST NOT continue after abort!
+    assert step2_cancelled is True      # In-flight worker coroutine MUST be cancelled, not orphaned!
     assert pointer.held == set()
     assert "left" in pointer.released_buttons
     assert pointer.closed is True
@@ -450,12 +498,85 @@ async def test_kill_switch_abort_halts_mid_inference_and_releases_held_button(tm
 
 
 @pytest.mark.asyncio
-async def test_confidence_abstain_and_preview_only_never_touch_pointer() -> None:
-    # 1. Low confidence triggers abstain escalation before clicking
+async def test_slow_pointer_cancel_never_presses_after_close_or_leaks_held_button() -> None:
+    import time as _time
+
+    press_entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    class _SlowPressPointer(_FakeVirtualPointer):
+        def button_press(self, button: str = "left") -> None:
+            loop.call_soon_threadsafe(press_entered.set)
+            _time.sleep(0.08)
+            assert not self.closed, "button_press executed after pointer.close()!"
+            super().button_press(button)
+
+    cursor = {"x": 300, "y": 300}
+    pointer = _SlowPressPointer(cursor)
+
+    async def press_caller(_name: str, _args: dict[str, Any]) -> dict[str, Any]:
+        return {"action": "press", "x": 300, "y": 500, "button": "left", "confidence": 0.95}
+
+    runner = VisionMotorRunner(
+        MCPVisionMotorClient("http://127.0.0.1:8767/mcp", tool_caller=press_caller),
+        motor_cfg=MotorConfig(target_fps=30.0, max_steps=5),
+        frame_capturer=lambda _r, _w: asyncio.sleep(0, result=(b"jpg", "image/jpeg")),
+        pointer_factory=lambda: pointer,  # type: ignore[arg-type]
+        cursor_getter=lambda: asyncio.sleep(0, result=dict(cursor)),
+        monitors_getter=lambda: asyncio.sleep(0, result=_sample_monitors()),
+        region_resolver=lambda _s: asyncio.sleep(0, result=_sample_region()),
+        overlay_emitter=lambda _t: asyncio.sleep(0),
+    )
+
+    task = asyncio.create_task(runner.run("Press slowly"))
+    await asyncio.wait_for(press_entered.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert pointer.closed is True
+    assert pointer.held == set()
+    # Close MUST be the final event (never press-after-close), and if pressed it was released before close
+    assert pointer.events[-1] == ("close",)
+    if ("press", "left") in pointer.events:
+        assert pointer.events.index(("release", "left")) > pointer.events.index(("press", "left"))
+        assert pointer.events.index(("close",)) > pointer.events.index(("release", "left"))
+
+
+@pytest.mark.asyncio
+async def test_keyboard_blocked_by_default_confidence_abstain_and_preview_stops_after_first_step() -> None:
+    cursor = {"x": 100, "y": 100}
+
+    # 1. Worker keyboard actions (`type` / `key`) are blocked by default and escalate as abstained
+    typed: list[str] = []
+    keys_sent: list[str] = []
+
+    async def kb_caller(_name: str, _args: dict[str, Any]) -> dict[str, Any]:
+        return {"action": "type", "text": "rm -rf /", "confidence": 0.99}
+
+    pointer_kb = _FakeVirtualPointer(cursor)
+    runner_kb = VisionMotorRunner(
+        MCPVisionMotorClient("http://127.0.0.1:8767/mcp", tool_caller=kb_caller),
+        motor_cfg=MotorConfig(allow_keyboard=False, target_fps=30.0),
+        frame_capturer=lambda _r, _w: asyncio.sleep(0, result=(b"jpg", "image/jpeg")),
+        pointer_factory=lambda: pointer_kb,  # type: ignore[arg-type]
+        cursor_getter=lambda: asyncio.sleep(0, result=dict(cursor)),
+        monitors_getter=lambda: asyncio.sleep(0, result=_sample_monitors()),
+        region_resolver=lambda _s: asyncio.sleep(0, result=_sample_region()),
+        overlay_emitter=lambda _t: asyncio.sleep(0),
+        text_typer=lambda t: asyncio.sleep(0, result={"typed": typed.append(t)}),
+        key_presser=lambda k: asyncio.sleep(0, result={"key": keys_sent.append(k)}),
+    )
+    res_kb = await runner_kb.run("Type something")
+    assert res_kb.abstained is True
+    assert res_kb.completed is False
+    assert "allow_keyboard" in res_kb.reason
+    assert typed == [] and keys_sent == []
+
+    # 2. Low confidence triggers abstain escalation before clicking
     async def low_conf_caller(_name: str, _args: dict[str, Any]) -> dict[str, Any]:
         return {"action": "click", "x": 500, "y": 500, "confidence": 0.15}
 
-    cursor = {"x": 100, "y": 100}
     pointer = _FakeVirtualPointer(cursor)
     client = MCPVisionMotorClient("http://127.0.0.1:8767/mcp", tool_caller=low_conf_caller)
     runner = VisionMotorRunner(
@@ -473,21 +594,20 @@ async def test_confidence_abstain_and_preview_only_never_touch_pointer() -> None
     assert res_low.completed is False
     assert ("press", "left") not in pointer.events
 
-    # 2. Preview-only (`--show`) renders overlay without even connecting a virtual pointer
-    step_num = 0
+    # 3. Preview-only (`--show`) renders Valen bbox overlay and stops after the FIRST actionable step!
+    preview_calls = 0
 
     async def preview_caller(_name: str, _args: dict[str, Any]) -> dict[str, Any]:
-        nonlocal step_num
-        step_num += 1
-        if step_num == 1:
-            return {"action": "click", "x": 400, "y": 600, "confidence": 0.92}
-        return {"action": "done"}
+        nonlocal preview_calls
+        preview_calls += 1
+        # Worker keeps returning click on the unchanged screen — preview MUST stop after step 1!
+        return {"decision": "click", "bbox": [0.4, 0.2, 0.6, 0.4], "confidence": 0.92}
 
     pointer_preview = _FakeVirtualPointer(cursor)
     overlays: list[OverlayTarget] = []
     runner_preview = VisionMotorRunner(
         MCPVisionMotorClient("http://127.0.0.1:8767/mcp", tool_caller=preview_caller),
-        motor_cfg=MotorConfig(target_fps=30.0),
+        motor_cfg=MotorConfig(target_fps=30.0, max_steps=40),
         frame_capturer=lambda _r, _w: asyncio.sleep(0, result=(b"jpg", "image/jpeg")),
         pointer_factory=lambda: pointer_preview,  # type: ignore[arg-type]
         cursor_getter=lambda: asyncio.sleep(0, result=dict(cursor)),
@@ -498,9 +618,13 @@ async def test_confidence_abstain_and_preview_only_never_touch_pointer() -> None
     res_prev = await runner_preview.run("Preview target", preview_only=True)
     assert res_prev.completed is True
     assert res_prev.preview_only is True
+    assert res_prev.steps == 1
+    assert preview_calls == 1
     assert pointer_preview.connected is False
     assert len(overlays) == 1
     assert overlays[0].kind == "preview"
+    assert overlays[0].width >= 190
+    assert overlays[0].height >= 95
 
 
 # ---------------------------------------------------------------------------
@@ -576,7 +700,7 @@ def test_doctor_reports_vision_motor_status(monkeypatch: pytest.MonkeyPatch) -> 
     cfg_ok = OmadiveConfig(motor=MotorConfig(endpoint="ws://127.0.0.1:8766/ws", model_hint="dexter-1"))
     checks_ok = {c.name: c for c in run_doctor(cfg_ok)}
     assert checks_ok["vision_motor"].status == "ok"
-    assert "websocket" in checks_ok["vision_motor"].detail
+    assert "websocket worker configured" in checks_ok["vision_motor"].detail
 
     # Configured invalid endpoint -> fail with actionable hint
     cfg_bad = OmadiveConfig(motor=MotorConfig(endpoint="ftp://invalid"))

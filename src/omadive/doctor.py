@@ -350,7 +350,7 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
                     DiagnosticCheck(
                         name="vision_motor",
                         status="ok",
-                        detail=f"{transport} worker ready ({ep}, model={model_hint}, capture={cap_tag}, fps={config.motor.target_fps})",
+                        detail=f"{transport} worker configured ({ep}, model={model_hint}, capture={cap_tag}, fps={config.motor.target_fps})",
                     )
                 )
         except Exception as exc:
