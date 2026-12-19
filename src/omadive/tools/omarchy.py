@@ -285,6 +285,16 @@ async def manage_reminders(
     raise ValueError("action must be one of: add, list, clear")
 
 
+_OSD_ICON_ALIASES: dict[str, str] = {
+    "dialog-warning": "󰀦",
+    "dialog-error": "󰅙",
+    "dialog-information": "󰋼",
+    "warning": "󰀦",
+    "error": "󰅙",
+    "info": "󰋼",
+}
+
+
 async def show_osd(
     message: str,
     *,
@@ -293,12 +303,16 @@ async def show_osd(
 ) -> dict[str, Any]:
     """Display a themed Omarchy Quickshell on-screen display banner."""
     args = ["osd", "-m", message.strip()]
-    if icon:
-        args.extend(["-i", icon.strip()])
+    resolved_icon = _OSD_ICON_ALIASES.get((icon or "").strip().lower(), (icon or "").strip())
+    if resolved_icon:
+        args.extend(["-i", resolved_icon])
+    else:
+        # Provide a compact microphone glyph so `omarchy osd` doesn't fall back to its default muted-speaker icon
+        args.extend(["-i", "󰍬"])
     if duration_ms is not None:
         args.extend(["-d", str(max(300, min(15000, int(duration_ms))))])
     output = await _run_omarchy(args)
-    return {"message": message.strip(), "icon": icon, "output": output}
+    return {"message": message.strip(), "icon": resolved_icon or "󰍬", "output": output}
 
 
 def register_omarchy_tools(registry: ToolRegistry) -> None:

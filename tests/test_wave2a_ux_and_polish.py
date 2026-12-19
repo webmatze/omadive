@@ -483,5 +483,53 @@ def test_bar_widget_qml_uses_real_omarchy_colors_and_popup_controls() -> None:
         "recentHistory",
         "Approve",
         "Reject",
+        "osdToastWindow",
+        "osd_toast",
+        "Text.WordWrap",
     ):
         assert required in qml, f"Missing expected popup control {required!r} in BarWidget.qml"
+
+
+@pytest.mark.asyncio
+async def test_daemon_emits_structured_multiline_osd_toast_and_auto_clears(tmp_path: Path) -> None:
+    cfg = OmadiveConfig(
+        socket_path=tmp_path / "osd.sock",
+        safety=SafetyConfig(osd_feedback=True, audit_log=False),
+    )
+    daemon = OmadiveDaemon(cfg)
+    sub_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=16)
+    daemon._subscribers.add(sub_q)
+
+    long_msg = (
+        "Opened Chromium on workspace 2, switched the theme to Tokyo Night, "
+        "and turned on nightlight across all displays."
+    )
+    daemon._notify_osd(long_msg, duration_ms=600)
+
+    snap = sub_q.get_nowait()
+    toast = snap["osd_toast"]
+    assert toast is not None
+    assert toast["message"] == long_msg
+    assert toast["kind"] == "info"
+    assert toast["icon"] == "󰍬"
+    assert toast["duration_ms"] == 600
+
+    # Confirmation warning maps freedesktop icon name to Nerd Font glyph and carries subtitle
+    daemon._notify_osd(
+        "Confirm: close_window?",
+        icon="dialog-warning",
+        kind="confirm",
+        subtitle="Left-click bar icon to approve · Right-click to reject",
+        duration_ms=600,
+    )
+    snap2 = sub_q.get_nowait()
+    toast2 = snap2["osd_toast"]
+    assert toast2 is not None
+    assert toast2["kind"] == "confirm"
+    assert toast2["icon"] == "󰀦"
+    assert "Left-click" in toast2["subtitle"]
+
+    # Wait for auto-clear task to dismiss the toast cleanly
+    await asyncio.sleep(0.75)
+    assert daemon.snapshot()["osd_toast"] is None
+    await daemon.close()

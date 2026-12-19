@@ -390,6 +390,8 @@ async def _emit_osd(message: str) -> None:
         proc = await asyncio.create_subprocess_exec(
             omarchy_bin,
             "osd",
+            "-i",
+            "󰚩",
             "-m",
             message[:120],
             stdin=asyncio.subprocess.DEVNULL,

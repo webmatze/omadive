@@ -47,7 +47,15 @@ Ui.BarWidget {
     property string overlayLabel: ""
     property string overlayKind: "click"
 
-    readonly property bool overlayMatchesScreen: !overlayMonitor || !root.screen || !root.screen.name || root.screen.name === overlayMonitor
+    // Native multi-line click-through OSD toast state
+    property bool osdVisible: false
+    property string osdMessage: ""
+    property string osdSubtitle: ""
+    property string osdGlyph: "󰍬"
+    property string osdKind: "info"
+
+    readonly property var hostScreen: (root.QsWindow && root.QsWindow.window && root.QsWindow.window.screen) ? root.QsWindow.window.screen : (root.screen ?? null)
+    readonly property bool overlayMatchesScreen: !overlayMonitor || !hostScreen || !hostScreen.name || hostScreen.name === overlayMonitor
     readonly property bool isConfirming: daemonState === "confirming"
 
     // Omarchy shell theme-aware palette (adapts to dark & light themes via Commons.Color)
@@ -88,6 +96,13 @@ Ui.BarWidget {
     readonly property color overlayColor: {
         if (overlayKind === "preview") return "#f9e2af";
         if (overlayKind === "drag") return "#cba6f7";
+        return accentCol;
+    }
+
+    readonly property color osdAccent: {
+        if (osdKind === "confirm") return "#fab387";
+        if (osdKind === "error") return "#f38ba8";
+        if (osdKind === "success" || osdKind === "listening") return "#a6e3a1";
         return accentCol;
     }
 
@@ -172,6 +187,15 @@ Ui.BarWidget {
             } else {
                 root.overlayVisible = false;
                 root.overlayMonitor = "";
+            }
+            if (payload.osd_toast && payload.osd_toast.message) {
+                root.osdMessage = String(payload.osd_toast.message);
+                root.osdSubtitle = payload.osd_toast.subtitle ? String(payload.osd_toast.subtitle) : "";
+                root.osdGlyph = payload.osd_toast.icon ? String(payload.osd_toast.icon) : "󰍬";
+                root.osdKind = payload.osd_toast.kind ? String(payload.osd_toast.kind) : "info";
+                root.osdVisible = true;
+            } else if (payload.osd_toast === null) {
+                root.osdVisible = false;
             }
             if (root.popupOpen && (root.lastReply !== prevReply || root.lastAction !== prevAction)) {
                 root.refreshHistory();
@@ -305,7 +329,7 @@ Ui.BarWidget {
     // Click-outside dismiss backdrop for the Quick-Settings Popup
     PanelWindow {
         id: popupBackdrop
-        screen: root.screen
+        screen: root.hostScreen
         visible: root.popupOpen
         color: "transparent"
         exclusionMode: ExclusionMode.Ignore
@@ -320,6 +344,7 @@ Ui.BarWidget {
 
         MouseArea {
             anchors.fill: parent
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
             onClicked: root.popupOpen = false
         }
     }
@@ -809,7 +834,7 @@ Ui.BarWidget {
     // Click-through Layer-Shell overlay showing live pointer targets & preview highlights
     PanelWindow {
         id: targetOverlay
-        screen: root.screen
+        screen: root.hostScreen
         visible: root.overlayVisible && root.overlayMatchesScreen
         color: "transparent"
         exclusionMode: ExclusionMode.Ignore
@@ -876,6 +901,121 @@ Ui.BarWidget {
                 color: "#cdd6f4"
                 font.pixelSize: 12
                 font.bold: true
+            }
+        }
+    }
+
+    // Native Omadive multi-line click-through OSD toast (compact icon + wrapped readable text)
+    PanelWindow {
+        id: osdToastWindow
+        screen: root.hostScreen
+        visible: root.osdVisible || osdCard.opacity > 0.01
+        color: "transparent"
+        exclusionMode: ExclusionMode.Ignore
+        WlrLayershell.layer: WlrLayer.Overlay
+        WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+        anchors {
+            top: true
+            bottom: true
+            left: true
+            right: true
+        }
+        mask: Region {}
+
+        TextMetrics {
+            id: osdMsgMetrics
+            font: osdMsgText.font
+            text: root.osdMessage
+        }
+
+        TextMetrics {
+            id: osdSubMetrics
+            font: osdSubText.font
+            text: root.osdSubtitle
+        }
+
+        readonly property real maxTextWidth: Math.min(540, Math.max(280, (root.hostScreen ? root.hostScreen.width * 0.46 : 520) - 78))
+        readonly property real resolvedTextWidth: Math.min(
+            maxTextWidth,
+            Math.max(120, Math.ceil(Math.max(osdMsgMetrics.advanceWidth, osdSubMetrics.advanceWidth)) + 4)
+        )
+
+        Rectangle {
+            id: osdCard
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 42
+            width: resolvedCardWidth
+            height: osdContentRow.implicitHeight + 22
+            radius: 12
+            color: root.surfaceBg
+            border.color: (root.osdKind === "confirm" || root.osdKind === "error") ? root.osdAccent : root.borderCol
+            border.width: 1
+            opacity: root.osdVisible ? 1.0 : 0.0
+
+            readonly property real resolvedCardWidth: osdToastWindow.resolvedTextWidth + 28 + 12 + 28
+
+            Behavior on opacity {
+                NumberAnimation { duration: 150; easing.type: Easing.OutCubic }
+            }
+
+            RowLayout {
+                id: osdContentRow
+                anchors.fill: parent
+                anchors.leftMargin: 14
+                anchors.rightMargin: 14
+                anchors.topMargin: 11
+                anchors.bottomMargin: 11
+                spacing: 12
+
+                Rectangle {
+                    Layout.preferredWidth: 28
+                    Layout.preferredHeight: 28
+                    Layout.alignment: Qt.AlignTop
+                    radius: 7
+                    color: Qt.rgba(root.osdAccent.r, root.osdAccent.g, root.osdAccent.b, 0.16)
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: root.osdGlyph
+                        color: root.osdAccent
+                        font.pixelSize: 15
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.alignment: Qt.AlignVCenter
+                    spacing: 3
+
+                    Text {
+                        id: osdMsgText
+                        Layout.preferredWidth: osdToastWindow.resolvedTextWidth
+                        Layout.maximumWidth: osdToastWindow.maxTextWidth
+                        text: root.osdMessage
+                        color: root.textPrimary
+                        font.pixelSize: 13
+                        font.weight: Font.Medium
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 4
+                        elide: Text.ElideRight
+                        lineHeight: 1.25
+                    }
+
+                    Text {
+                        id: osdSubText
+                        visible: root.osdSubtitle.length > 0
+                        Layout.preferredWidth: osdToastWindow.resolvedTextWidth
+                        Layout.maximumWidth: osdToastWindow.maxTextWidth
+                        text: root.osdSubtitle
+                        color: root.textMuted
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                        maximumLineCount: 2
+                        elide: Text.ElideRight
+                        lineHeight: 1.2
+                    }
+                }
             }
         }
     }

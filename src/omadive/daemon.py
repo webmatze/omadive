@@ -87,6 +87,9 @@ class OmadiveDaemon:
         self._confirm_future: asyncio.Future[bool] | None = None
         self._overlay_target: dict[str, Any] | None = None
         self._overlay_clear_task: asyncio.Task[None] | None = None
+        self._osd_toast: dict[str, Any] | None = None
+        self._osd_seq: int = 0
+        self._osd_clear_task: asyncio.Task[None] | None = None
         self._tts_proc: asyncio.subprocess.Process | None = None
         self._tts_task: asyncio.Task[None] | None = None
         self._tts_muted_until: float = 0.0
@@ -114,26 +117,110 @@ class OmadiveDaemon:
             "speak_replies": self.config.safety.speak_replies,
             "pending_confirmation": self._pending_confirmation,
             "overlay_target": self._overlay_target,
+            "osd_toast": self._osd_toast,
             "last_reply": self.last_reply,
             "last_action": self.last_action,
             "last_error": self.last_error,
             "updated_at": round(self.updated_at, 3),
         }
 
-    def _notify_osd(self, message: str, *, icon: str | None = None) -> None:
-        """Emit a non-blocking Omarchy Quickshell OSD banner when enabled."""
-        if not self.config.safety.osd_feedback or not message.strip():
+    @staticmethod
+    def _resolve_osd_style(icon: str | None, kind: str | None) -> tuple[str, str]:
+        """Map an OSD kind or freedesktop icon name to `(kind, nerd_font_glyph)`."""
+        norm_kind = (kind or "").strip().lower()
+        norm_icon = (icon or "").strip()
+        if norm_kind == "confirm" or norm_icon == "dialog-warning":
+            return "confirm", "󰀦"
+        if norm_kind == "error" or norm_icon == "dialog-error":
+            return "error", "󰅙"
+        if norm_kind == "approved":
+            return "success", "󰄬"
+        if norm_kind == "rejected":
+            return "error", "󰅖"
+        if norm_kind == "listening" or norm_icon in {"audio-input-microphone", "listening"}:
+            return "listening", "󰍬"
+        glyph = norm_icon if (norm_icon and len(norm_icon) <= 2) else "󰍬"
+        return (norm_kind or "info"), glyph
+
+    def _clear_osd_toast(self, *, only_kind: str | None = None) -> None:
+        if self._osd_toast is None:
+            return
+        if only_kind is not None and self._osd_toast.get("kind") != only_kind:
+            return
+        if self._osd_clear_task and not self._osd_clear_task.done():
+            self._osd_clear_task.cancel()
+        self._osd_clear_task = None
+        self._osd_toast = None
+        self._broadcast(self.snapshot())
+
+    def _notify_osd(
+        self,
+        message: str,
+        *,
+        icon: str | None = None,
+        kind: str | None = None,
+        subtitle: str = "",
+        duration_ms: int | None = None,
+    ) -> None:
+        """Display a multi-line Quickshell toast via BarWidget.qml (falling back to `omarchy osd` if headless)."""
+        clean = " ".join(message.strip().split())
+        if not self.config.safety.osd_feedback or not clean:
             return
         if self._osd_runner is not None:
             with contextlib.suppress(Exception):
                 self._osd_runner(message, icon)
             return
+
+        resolved_kind, glyph = self._resolve_osd_style(icon, kind)
+        if duration_ms is not None:
+            resolved_ms = max(600, min(60000, int(duration_ms)))
+        elif resolved_kind == "confirm":
+            resolved_ms = 30000
+        elif resolved_kind == "error":
+            resolved_ms = 4800
+        else:
+            # Scale reading time smoothly for multi-line replies
+            resolved_ms = min(5600, max(2600, 1900 + len(clean) * 28))
+
+        self._osd_seq += 1
+        toast_payload: dict[str, Any] = {
+            "id": self._osd_seq,
+            "message": clean[:280],
+            "subtitle": " ".join(subtitle.strip().split())[:140],
+            "icon": glyph,
+            "kind": resolved_kind,
+            "duration_ms": resolved_ms,
+        }
+        self._osd_toast = toast_payload
+        self._broadcast(self.snapshot())
+
+        if self._osd_clear_task and not self._osd_clear_task.done():
+            self._osd_clear_task.cancel()
+
+        async def _clear_toast_after(delay_s: float, toast_id: int) -> None:
+            try:
+                await asyncio.sleep(delay_s)
+                if self._osd_toast is not None and self._osd_toast.get("id") == toast_id:
+                    self._osd_toast = None
+                    self._broadcast(self.snapshot())
+            except asyncio.CancelledError:
+                pass
+
+        with contextlib.suppress(RuntimeError):
+            self._osd_clear_task = asyncio.create_task(
+                _clear_toast_after(resolved_ms / 1000.0, self._osd_seq),
+                name="omadive-osd-clear",
+            )
+
+        # When the Omadive Quickshell BarWidget is subscribed, it renders the multi-line toast natively.
+        if self._subscribers:
+            return
+
+        # Headless / CLI-only fallback: invoke system `omarchy osd` with a valid short Nerd Font glyph.
         omarchy_bin = shutil.which("omarchy")
         if not omarchy_bin:
             return
-        cmd = [omarchy_bin, "osd", "-m", message.strip()[:120]]
-        if icon:
-            cmd.extend(["-i", icon])
+        cmd = [omarchy_bin, "osd", "-i", glyph, "-m", clean[:120]]
 
         async def _fire() -> None:
             with contextlib.suppress(Exception):
@@ -378,7 +465,13 @@ class OmadiveDaemon:
         arg_preview = json.dumps(req.arguments, ensure_ascii=False) if req.arguments else ""
         detail = f"Confirm {req.tool}{(' ' + arg_preview) if arg_preview else ''}? (Click bar or run omadive confirm)"
         self._set_state("confirming", detail=detail)
-        self._notify_osd(f"Confirm: {req.tool}?", icon="dialog-warning")
+        self._notify_osd(
+            f"Confirm: {req.tool}?",
+            icon="dialog-warning",
+            kind="confirm",
+            subtitle="Left-click bar icon to approve · Right-click to reject",
+            duration_ms=int(req.timeout_seconds * 1000),
+        )
 
         try:
             return bool(await asyncio.wait_for(future, timeout=req.timeout_seconds))
@@ -388,10 +481,11 @@ class OmadiveDaemon:
             if self._confirm_future is future:
                 self._pending_confirmation = None
                 self._confirm_future = None
-            # Clear confirmation highlight overlay as soon as approval/rejection/timeout finishes
+            # Clear confirmation highlight overlay & confirm toast once resolved/timed out
             if self._overlay_target is not None:
                 self._overlay_target = None
                 self._broadcast(self.snapshot())
+            self._clear_osd_toast(only_kind="confirm")
 
     def resolve_confirmation(
         self,
@@ -416,7 +510,11 @@ class OmadiveDaemon:
             }
         future.set_result(bool(approved))
         verb = "Approved" if approved else "Rejected"
-        self._notify_osd(f"{verb}: {pending.get('tool')}")
+        self._notify_osd(
+            f"{verb}: {pending.get('tool')}",
+            kind="approved" if approved else "rejected",
+            duration_ms=2200,
+        )
         return {
             "ok": True,
             "approved": bool(approved),
@@ -1076,6 +1174,11 @@ class OmadiveDaemon:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._overlay_clear_task
         self._overlay_target = None
+        if self._osd_clear_task and not self._osd_clear_task.done():
+            self._osd_clear_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._osd_clear_task
+        self._osd_toast = None
         await self.stop_listening()
         if self._server is not None:
             self._server.close()
