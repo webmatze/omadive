@@ -149,12 +149,22 @@ One daemon and one `ToolRegistry` serve every interface — voice, CLI, full-dup
 - **AI backend:** Any supported provider — e.g. a free-tier **Google Gemini API key** (`gemini-3.5-flash-lite`), OpenAI, Anthropic, OpenRouter, or **100% local Ollama / `omarchy models`**
 - **Optional external tools:** `whisper-cpp` (`whisper-cli`) for offline STT, `ollama` for offline LLMs, `playerctl` for media controls, `libnotify` for desktop notifications, `at-spi2-core` + `python-gobject` for AT-SPI semantic UI trees, and `ydotool` as a fallback pointer backend on non-wlroots compositors
 
-### 1. Clone & Install
+### 1. Download, Verify & Install (Pinned `v0.2.0` Release)
+
+All releases are tagged at an immutable commit (`v0.2.0` = `86e06ccc59108ad220201165c5fbe1ca6671101a`) with a published SHA-256 checksum and a committed `uv.lock` dependency lockfile:
 
 ```bash
-git clone https://github.com/webmatze/omadive.git
-cd omadive
-uv tool install --editable .
+# 1. Download and verify the pinned v0.2.0 release archive
+curl -fsSLO https://github.com/webmatze/omadive/releases/download/v0.2.0/omadive-0.2.0.tar.gz
+echo "e4d1bd7cdb3b90d45c5cc8eb5b89d6f7e958f6b5c7214ebd151de7c2d269c2b9  omadive-0.2.0.tar.gz" | sha256sum -c -
+mkdir -p ~/.local/share/omadive-src
+tar -xzf omadive-0.2.0.tar.gz -C ~/.local/share/omadive-src
+cd ~/.local/share/omadive-src/omadive-0.2.0
+
+# 2. Install into an isolated virtualenv enforcing the committed uv.lock hashes
+uv sync --locked --no-dev
+mkdir -p ~/.local/bin
+ln -sf "$PWD/.venv/bin/omadive" ~/.local/bin/omadive
 ```
 
 ### 2. Guided Setup (Recommended)
@@ -167,24 +177,24 @@ omarchy-restart-shell
 ```
 
 <details>
-<summary>Or install step by step manually (Gemini quick start / AUR / Omarchy plugin CLI)</summary>
+<summary>Or install step by step manually / build the Arch package (`packaging/PKGBUILD`)</summary>
 
 ```bash
-# 1. Add your API key (or skip for 100% local Ollama / omarchy models)
+# Option A: Build & install the SHA-256-verified Arch package from packaging/PKGBUILD
+cd ~/.local/share/omadive-src/omadive-0.2.0/packaging
+makepkg -si
+
+# Option B: Configure manually from the verified release directory
 mkdir -p ~/.config/omadive
 cp .env.example ~/.config/omadive/.env
-# Edit ~/.config/omadive/.env and set GEMINI_API_KEY=...
+# Edit ~/.config/omadive/.env and set GEMINI_API_KEY=... (or skip for local Ollama / omarchy models)
 
-# 2. Install & enable the Omarchy top-bar icon
+# Install & enable the Omarchy top-bar icon from the verified release checkout
 omadive install-plugin --enable
-# Or directly from GitHub via Omarchy's plugin CLI:
-# omarchy plugin add https://github.com/webmatze/omadive.git --enable
 omarchy-restart-shell
 
-# 3. Verify everything is ready
+# Verify everything is ready
 omadive doctor
-
-# Arch / AUR package recipe is also available in packaging/PKGBUILD
 ```
 
 </details>
@@ -242,9 +252,10 @@ rm -f ~/.config/systemd/user/omadive.service
 systemctl --user daemon-reload
 
 # 3. Uninstall the CLI backend (choose whichever method you used)
-uv tool uninstall omadive
-# or if installed via AUR:
-# yay -Rns omadive-git
+rm -f ~/.local/bin/omadive
+rm -rf ~/.local/share/omadive-src
+# or if installed via packaging/PKGBUILD:
+# pacman -Rns omadive
 
 # 4. (Optional) Remove saved config, API keys, and audit logs
 rm -rf ~/.config/omadive ~/.local/share/omadive

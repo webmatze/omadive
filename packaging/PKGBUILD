@@ -1,6 +1,6 @@
 # Maintainer: webmatze <https://github.com/webmatze/omadive>
-pkgname=omadive-git
-pkgver=0.2.0.r41.ga4f7bf5
+pkgname=omadive
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Voice-controlled desktop assistant and MCP server for Omarchy Linux (Hyprland/Wayland)"
 arch=('any')
@@ -19,7 +19,6 @@ depends=(
   'wl-clipboard'
 )
 makedepends=(
-  'git'
   'python-build'
   'python-installer'
   'python-hatchling'
@@ -33,23 +32,17 @@ optdepends=(
   'python-gobject: Python GI bindings for AT-SPI'
   'ydotool: fallback Wayland pointer control on non-wlroots compositors'
 )
-provides=('omadive')
-conflicts=('omadive')
-source=("git+${url}.git")
-sha256sums=('SKIP')
-
-pkgver() {
-  cd "${srcdir}/omadive"
-  printf "0.2.0.r%s.g%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
-}
+conflicts=('omadive-git')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/${pkgname}-${pkgver}.tar.gz")
+sha256sums=('e4d1bd7cdb3b90d45c5cc8eb5b89d6f7e958f6b5c7214ebd151de7c2d269c2b9')
 
 build() {
-  cd "${srcdir}/omadive"
+  cd "${srcdir}/${pkgname}-${pkgver}"
   python -m build --wheel --no-isolation
 }
 
 package() {
-  cd "${srcdir}/omadive"
+  cd "${srcdir}/${pkgname}-${pkgver}"
   python -m installer --destdir="${pkgdir}" dist/*.whl
 
   # Install Omarchy Quickshell top-bar plugin files
