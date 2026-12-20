@@ -149,21 +149,17 @@ One daemon and one `ToolRegistry` serve every interface — voice, CLI, full-dup
 - **AI backend:** Any supported provider — e.g. a free-tier **Google Gemini API key** (`gemini-3.5-flash-lite`), OpenAI, Anthropic, OpenRouter, or **100% local Ollama / `omarchy models`**
 - **Optional external tools:** `whisper-cpp` (`whisper-cli`) for offline STT, `ollama` for offline LLMs, `playerctl` for media controls, `libnotify` for desktop notifications, `at-spi2-core` + `python-gobject` for AT-SPI semantic UI trees, and `ydotool` as a fallback pointer backend on non-wlroots compositors
 
-### 1. Download, Verify & Install (Pinned `v0.2.0` Release)
+### 1. Download, Verify & Install (Immutable `v0.2.0` Release)
 
-All releases are tagged at an immutable commit (`v0.2.0` = `86e06ccc59108ad220201165c5fbe1ca6671101a`) with a published SHA-256 checksum and a committed `uv.lock` dependency lockfile:
+Releases are published as GitHub Immutable Releases (`v0.2.0` = `86e06ccc59108ad220201165c5fbe1ca6671101a`) with a published SHA-256 checksum and a committed `uv.lock` dependency lockfile. The command below chains download, checksum verification, extraction, and lockfile-enforced install with `&&` so nothing unpacks or installs if verification fails:
 
 ```bash
-# 1. Download and verify the pinned v0.2.0 release archive
-curl -fsSLO https://github.com/webmatze/omadive/releases/download/v0.2.0/omadive-0.2.0.tar.gz
-echo "e4d1bd7cdb3b90d45c5cc8eb5b89d6f7e958f6b5c7214ebd151de7c2d269c2b9  omadive-0.2.0.tar.gz" | sha256sum -c -
-mkdir -p ~/.local/share/omadive-src
-tar -xzf omadive-0.2.0.tar.gz -C ~/.local/share/omadive-src
-cd ~/.local/share/omadive-src/omadive-0.2.0
-
-# 2. Install into an isolated virtualenv enforcing the committed uv.lock hashes
-uv sync --locked --no-dev
-mkdir -p ~/.local/bin
+curl -fsSLO https://github.com/webmatze/omadive/releases/download/v0.2.0/omadive-0.2.0.tar.gz && \
+echo "e4d1bd7cdb3b90d45c5cc8eb5b89d6f7e958f6b5c7214ebd151de7c2d269c2b9  omadive-0.2.0.tar.gz" | sha256sum -c - && \
+mkdir -p ~/.local/share/omadive-src ~/.local/bin && \
+tar -xzf omadive-0.2.0.tar.gz -C ~/.local/share/omadive-src && \
+cd ~/.local/share/omadive-src/omadive-0.2.0 && \
+uv sync --locked --no-dev && \
 ln -sf "$PWD/.venv/bin/omadive" ~/.local/bin/omadive
 ```
 
