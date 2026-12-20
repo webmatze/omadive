@@ -40,14 +40,19 @@ SPECIAL_KEY_ALIASES: dict[str, str] = {
 
 
 async def type_text(text: str, press_enter: bool = False, delay_ms: int = 0) -> dict[str, Any]:
-    """Type UTF-8 text into the currently focused Wayland window via wtype."""
-    cmd = ["wtype"]
-    if delay_ms > 0:
-        cmd.extend(["-d", str(delay_ms)])
-    cmd.extend(["--", text])
-    rc, _, stderr = await run_subprocess(cmd)
-    if rc != 0:
-        raise RuntimeError(stderr or f"wtype failed with code {rc}")
+    """Type UTF-8 text into the currently focused Wayland window via wtype over stdin.
+
+    Text is passed exclusively through stdin (`wtype -`) rather than CLI arguments so dictated
+    or sensitive content is never exposed via process command-line arguments (`/proc/<pid>/cmdline`).
+    """
+    if text:
+        cmd = ["wtype"]
+        if delay_ms > 0:
+            cmd.extend(["-d", str(delay_ms)])
+        cmd.append("-")
+        rc, _, stderr = await run_subprocess(cmd, input_bytes=text.encode("utf-8"))
+        if rc != 0:
+            raise RuntimeError(stderr or f"wtype failed with code {rc}")
 
     if press_enter:
         rc2, _, stderr2 = await run_subprocess(["wtype", "-k", "Return"])

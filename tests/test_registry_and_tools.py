@@ -206,16 +206,22 @@ async def test_input_and_system_tools(monkeypatch: pytest.MonkeyPatch) -> None:
 
     res_type = await reg.execute("type_text", {"text": "Hello world", "press_enter": True})
     assert res_type.ok
-    assert invocations[1][0] == ["wtype", "--", "Hello world"]
-    assert invocations[2][0] == ["wtype", "-k", "Return"]
+    assert invocations[1] == (["wtype", "-"], b"Hello world")
+    assert "Hello world" not in invocations[1][0]
+    assert invocations[2] == (["wtype", "-k", "Return"], None)
+
+    res_type_delay = await reg.execute("type_text", {"text": "private-note", "delay_ms": 15})
+    assert res_type_delay.ok
+    assert invocations[3] == (["wtype", "-d", "15", "-"], b"private-note")
+    assert "private-note" not in invocations[3][0]
 
     res_clip = await reg.execute("set_clipboard", {"text": "copied"})
     assert res_clip.ok
-    assert invocations[3] == (["wl-copy"], b"copied")
+    assert invocations[4] == (["wl-copy"], b"copied")
 
     res_vol = await reg.execute("set_volume", {"delta": -10})
     assert res_vol.ok
-    assert ["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "10%-"] == invocations[4][0]
+    assert ["wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "10%-"] == invocations[5][0]
 
     res_bad_url = await reg.execute("open_url", {"url": "javascript:alert(1)"})
     assert not res_bad_url.ok
