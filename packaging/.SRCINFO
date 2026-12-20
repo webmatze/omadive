@@ -1,0 +1,34 @@
+pkgbase = omadive-git
+	pkgdesc = Voice-controlled desktop assistant and MCP server for Omarchy Linux (Hyprland/Wayland)
+	pkgver = 0.2.0.r41.ga4f7bf5
+	pkgrel = 1
+	url = https://github.com/webmatze/omadive
+	arch = any
+	license = MIT
+	makedepends = git
+	makedepends = python-build
+	makedepends = python-installer
+	makedepends = python-hatchling
+	depends = python>=3.11
+	depends = python-google-genai
+	depends = python-mcp
+	depends = python-pydantic
+	depends = python-websockets
+	depends = pipewire-audio
+	depends = wireplumber
+	depends = grim
+	depends = wtype
+	depends = wl-clipboard
+	optdepends = whisper-cpp: local offline speech-to-text via whisper-cli
+	optdepends = ollama: local offline LLM execution
+	optdepends = playerctl: media playback control
+	optdepends = libnotify: desktop notifications
+	optdepends = at-spi2-core: semantic AT-SPI UI tree perception
+	optdepends = python-gobject: Python GI bindings for AT-SPI
+	optdepends = ydotool: fallback Wayland pointer control on non-wlroots compositors
+	provides = omadive
+	conflicts = omadive
+	source = git+https://github.com/webmatze/omadive.git
+	sha256sums = SKIP
+
+pkgname = omadive-git

@@ -4,7 +4,7 @@
   "name": "Omadive Voice Control",
   "version": "0.2.0",
   "author": "webmatze",
-  "description": "Toggle real-time AI voice control for Omarchy (Hyprland) from the top bar",
+  "description": "Real-time AI voice & computer-use control for Omarchy (Hyprland/Wayland) with Quick-Settings popup and native countdown OSD",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "BarWidget.qml"

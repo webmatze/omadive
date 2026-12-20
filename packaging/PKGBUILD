@@ -1,6 +1,6 @@
 # Maintainer: webmatze <https://github.com/webmatze/omadive>
 pkgname=omadive-git
-pkgver=0.2.0.r0.g0000000
+pkgver=0.2.0.r41.ga4f7bf5
 pkgrel=1
 pkgdesc="Voice-controlled desktop assistant and MCP server for Omarchy Linux (Hyprland/Wayland)"
 arch=('any')
@@ -8,8 +8,12 @@ url="https://github.com/webmatze/omadive"
 license=('MIT')
 depends=(
   'python>=3.11'
+  'python-google-genai'
+  'python-mcp'
   'python-pydantic'
-  'pipewire'
+  'python-websockets'
+  'pipewire-audio'
+  'wireplumber'
   'grim'
   'wtype'
   'wl-clipboard'
@@ -21,10 +25,7 @@ makedepends=(
   'python-hatchling'
 )
 optdepends=(
-  'python-google-genai: Google Gemini LLM, native audio, and Gemini Live provider'
-  'python-websockets: OpenAI Realtime streaming voice mode'
-  'python-mcp: built-in MCP server (omadive mcp)'
-  'whisper.cpp: local offline speech-to-text via whisper-cli'
+  'whisper-cpp: local offline speech-to-text via whisper-cli'
   'ollama: local offline LLM execution'
   'playerctl: media playback control'
   'libnotify: desktop notifications'

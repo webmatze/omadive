@@ -142,12 +142,12 @@ One daemon and one `ToolRegistry` serve every interface — voice, CLI, full-dup
 
 ## 🚀 60-Second Quick Start
 
-### Prerequisites
+### Prerequisites & External Dependencies
 
-- **Omarchy Linux** (Hyprland 0.55+ Lua API & Quickshell)
-- **PipeWire** (`pw-record` / `wpctl`), `wtype`, `wl-copy`, `playerctl`, `grim` (pre-installed on Omarchy)
-- **[`uv`](https://docs.astral.sh/uv/)** (Python 3.11+)
-- Any supported AI backend — e.g. a free-tier **Google Gemini API key** (`gemini-3.5-flash-lite`), OpenAI, Anthropic, OpenRouter, or **100% local Ollama / `omarchy models`**
+- **Core (pre-installed on Omarchy Linux):** Hyprland 0.55+ Lua API, Quickshell, `pipewire-audio` (`pw-record`), `wireplumber` (`wpctl`), `grim`, `wtype`, `wl-clipboard` (`wl-copy`), and the `omarchy` CLI
+- **Python runtime:** Python 3.11+ via **[`uv`](https://docs.astral.sh/uv/)** (or Arch packages via [`packaging/PKGBUILD`](packaging/PKGBUILD))
+- **AI backend:** Any supported provider — e.g. a free-tier **Google Gemini API key** (`gemini-3.5-flash-lite`), OpenAI, Anthropic, OpenRouter, or **100% local Ollama / `omarchy models`**
+- **Optional external tools:** `whisper-cpp` (`whisper-cli`) for offline STT, `ollama` for offline LLMs, `playerctl` for media controls, `libnotify` for desktop notifications, `at-spi2-core` + `python-gobject` for AT-SPI semantic UI trees, and `ydotool` as a fallback pointer backend on non-wlroots compositors
 
 ### 1. Clone & Install
 
@@ -224,10 +224,33 @@ Click the microphone icon in your Omarchy top bar to arm Omadive:
 | 🔵 Blue (`󰍬`) | `armed` / `listening` | Ready (in PTT mode, mic is **still off** until you hold your key) |
 | 🟢 Green (`󰍬`) | `recording` / `speech` | Actively recording your voice command |
 | 🟡 Yellow (`󰔟`) | `thinking` / `executing` | AI planning & executing desktop actions |
-| 🟠 Orange (`󰀦`) | `confirming` | Waiting for local approval (**Left-click:** Approve · **Right-click:** Reject) |
+| 🟠 Orange (`󰀦`) | `confirming` | Waiting for local approval (interactive **Cancel / Approve** countdown OSD, or bar icon click) |
 | 🔴 Red (`󰍭`) | `error` | Error (hover tooltip or open Quick-Settings popup for details) |
 
-> **Left-click:** Toggle On/Off (or Approve when confirming) · **Right-click:** Open/close Quick-Settings Popup (activation mode, providers, TTS, history, Approve/Reject) · **Middle-click:** Instant stop / cancel
+> **Left-click:** Toggle On/Off (or Approve when confirming) · **Right-click:** Open/close Quick-Settings Popup (activation mode, providers, TTS, history, Approve/Reject) · **Middle-click:** Instant stop / cancel · **Native OSD:** Multi-line click-through status toast plus an interactive **Cancel / Approve** countdown dialog for guarded actions
+
+### 5. Uninstall / Removal
+
+```bash
+# 1. Remove the Omarchy top-bar plugin and reload the shell
+omarchy plugin remove webmatze.omadive
+omarchy-restart-shell
+
+# 2. Stop and remove the optional systemd user service (if installed)
+systemctl --user disable --now omadive.service 2>/dev/null || true
+rm -f ~/.config/systemd/user/omadive.service
+systemctl --user daemon-reload
+
+# 3. Uninstall the CLI backend (choose whichever method you used)
+uv tool uninstall omadive
+# or if installed via AUR:
+# yay -Rns omadive-git
+
+# 4. (Optional) Remove saved config, API keys, and audit logs
+rm -rf ~/.config/omadive ~/.local/share/omadive
+```
+
+*(Also remove the `omadive` keybinds you added to `~/.config/hypr/hyprland.lua` and run `hyprctl reload`.)*
 
 ---
 
