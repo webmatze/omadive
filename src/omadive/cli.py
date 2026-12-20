@@ -591,6 +591,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--port", type=int, default=8765, help="HTTP port (for --transport http)")
     p_mcp.add_argument("--path", default="/mcp", help="HTTP endpoint path (default: /mcp)")
     p_mcp.add_argument(
+        "--auth-token-file",
+        default=None,
+        help="Path to a 0600 file containing the Bearer auth token for --transport http (alternative to OMADIVE_MCP_AUTH_TOKEN)",
+    )
+    p_mcp.add_argument(
+        "--http-scope",
+        choices=["read", "control"],
+        default="read",
+        help="Authorization scope for HTTP MCP clients: 'read' (read-only desktop state/tools, default) or 'control' (non-destructive actions)",
+    )
+    p_mcp.add_argument(
+        "--tls-certfile",
+        default=None,
+        help="Path to TLS certificate PEM file (required when --host is non-loopback)",
+    )
+    p_mcp.add_argument(
+        "--tls-keyfile",
+        default=None,
+        help="Path to TLS private key PEM file (required when --host is non-loopback)",
+    )
+    p_mcp.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=[],
+        help="Explicitly allow a browser Origin header for --transport http (repeatable; default: deny cross-origin)",
+    )
+    p_mcp.add_argument(
         "--allow-destructive",
         action="store_true",
         help="Allow destructive tools (e.g. close_window) over MCP without local confirmation",
@@ -697,7 +724,12 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_cmd_listen_once(config))
     if args.command == "mcp":
         try:
-            from omadive.mcp_server import run_mcp_http, run_mcp_stdio
+            from omadive.mcp_server import (
+                load_auth_token,
+                run_mcp_http,
+                run_mcp_stdio,
+                validate_http_listener_security,
+            )
         except ImportError as exc:
             print(
                 "Error: `omadive mcp` requires the 'mcp' package "
@@ -724,13 +756,35 @@ def main(argv: list[str] | None = None) -> int:
             backup_count=config.safety.audit_backup_count,
         )
         if args.transport == "http":
+            if args.http_scope == "read" and args.allow_destructive:
+                print(
+                    "Error: --allow-destructive cannot be combined with --http-scope read; pass --http-scope control.",
+                    file=sys.stderr,
+                )
+                return 2
+            http_allow_destructive = allow_destructive if args.http_scope == "control" else False
+            try:
+                auth_token = load_auth_token(auth_token_file=args.auth_token_file)
+                tls_certfile, tls_keyfile = validate_http_listener_security(
+                    host=args.host,
+                    tls_certfile=args.tls_certfile,
+                    tls_keyfile=args.tls_keyfile,
+                )
+            except ValueError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
             asyncio.run(
                 run_mcp_http(
+                    auth_token=auth_token,
+                    http_scope=args.http_scope,
                     host=args.host,
                     port=args.port,
                     path=args.path,
+                    tls_certfile=tls_certfile,
+                    tls_keyfile=tls_keyfile,
+                    allowed_origins=set(args.allowed_origin or ()),
                     dry_run=dry_run,
-                    allow_destructive=allow_destructive,
+                    allow_destructive=http_allow_destructive,
                     blocked_tools=blocked_tools,
                     audit_logger=audit_logger,
                 )

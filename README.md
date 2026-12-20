@@ -284,12 +284,25 @@ Or directly from a local clone via `uv`:
 }
 ```
 
-### Streamable HTTP Transport
+### Streamable HTTP Transport (Optional, Authenticated)
+
+`stdio` is the default and recommended transport. If you explicitly opt into Streamable HTTP, Omadive requires a strong Bearer token (`>= 32` chars via `OMADIVE_MCP_AUTH_TOKEN` or a `0600` `--auth-token-file`), defaults to read-only authorization (`--http-scope read`), rejects cross-origin/DNS-rebinding requests, and **requires TLS (`--tls-certfile` + `--tls-keyfile`)** for any non-loopback bind host:
 
 ```bash
+export OMADIVE_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+
+# Loopback read-only (default scope):
 omadive mcp --transport http --host 127.0.0.1 --port 8765
-# MCP endpoint: http://127.0.0.1:8765/mcp
+
+# Loopback with explicit control authorization (still blocks destructive/confirm_tools by default):
+omadive mcp --transport http --host 127.0.0.1 --port 8765 --http-scope control
+
+# Non-loopback listener requires TLS:
+omadive mcp --transport http --host 0.0.0.0 --port 8765 \
+  --tls-certfile /path/to/cert.pem --tls-keyfile /path/to/key.pem
 ```
+
+Clients must send `Authorization: Bearer <token>` on every request to `/mcp`.
 
 **Exposed MCP Resources:**
 - `omadive://state/desktop` — Live snapshot of active window, open windows, workspaces, and monitors
