@@ -286,7 +286,10 @@ Or directly from a local clone via `uv`:
 
 ### Streamable HTTP Transport (Optional, Authenticated)
 
-`stdio` is the default and recommended transport. If you explicitly opt into Streamable HTTP, Omadive requires a strong Bearer token (`>= 32` chars via `OMADIVE_MCP_AUTH_TOKEN` or a `0600` `--auth-token-file`), defaults to read-only authorization (`--http-scope read`), rejects cross-origin/DNS-rebinding requests, and **requires TLS (`--tls-certfile` + `--tls-keyfile`)** for any non-loopback bind host:
+`stdio` is the default and recommended transport. If you explicitly opt into Streamable HTTP, Omadive requires a strong printable-ASCII Bearer token (`>= 32` chars via `OMADIVE_MCP_AUTH_TOKEN` or a `0600` `--auth-token-file`), rejects all requests carrying a browser `Origin` header (no CORS), validates loopback `Host` headers (with optional `--allowed-host` for local reverse proxies), and **requires TLS (`--tls-certfile` + `0600` `--tls-keyfile`)** for any non-loopback bind host:
+
+- **`--http-scope read` (default):** Read-only desktop state and inspection tools — note this includes `capture_screen`, `get_ui_elements`, and `get_clipboard` (can inspect visible screen and clipboard contents).
+- **`--http-scope control`:** Adds desktop action tools — including `open_app`, `type_text`, `press_keys`, and pointer input (effectively interactive desktop control as your user). Destructive tools (`close_window`, `handoff_coding_task`) and `safety.confirm_tools` remain blocked over HTTP unless `--allow-destructive` is also explicitly passed on the CLI (never inherited from `safety.mode = "permissive"`).
 
 ```bash
 export OMADIVE_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
@@ -294,7 +297,7 @@ export OMADIVE_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
 # Loopback read-only (default scope):
 omadive mcp --transport http --host 127.0.0.1 --port 8765
 
-# Loopback with explicit control authorization (still blocks destructive/confirm_tools by default):
+# Loopback with explicit desktop control authorization:
 omadive mcp --transport http --host 127.0.0.1 --port 8765 --http-scope control
 
 # Non-loopback listener requires TLS:

@@ -599,7 +599,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--http-scope",
         choices=["read", "control"],
         default="read",
-        help="Authorization scope for HTTP MCP clients: 'read' (read-only desktop state/tools, default) or 'control' (non-destructive actions)",
+        help=(
+            "Authorization scope for HTTP MCP clients: 'read' (default; read-only inspection including "
+            "capture_screen and get_clipboard) or 'control' (desktop actions including open_app, "
+            "type_text, press_keys, and pointer input; destructive/confirm_tools still require --allow-destructive)"
+        ),
     )
     p_mcp.add_argument(
         "--tls-certfile",
@@ -609,13 +613,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--tls-keyfile",
         default=None,
-        help="Path to TLS private key PEM file (required when --host is non-loopback)",
+        help="Path to TLS private key PEM file (0600, required when --host is non-loopback)",
     )
     p_mcp.add_argument(
-        "--allowed-origin",
+        "--allowed-host",
         action="append",
         default=[],
-        help="Explicitly allow a browser Origin header for --transport http (repeatable; default: deny cross-origin)",
+        help="Explicitly allow an additional Host header for loopback --transport http (e.g. behind a local reverse proxy)",
     )
     p_mcp.add_argument(
         "--allow-destructive",
@@ -762,7 +766,13 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                 )
                 return 2
-            http_allow_destructive = allow_destructive if args.http_scope == "control" else False
+            # Over HTTP, destructive tools and confirm_tools require explicit --allow-destructive (never inherited from config)
+            http_allow_destructive = bool(args.allow_destructive) and args.http_scope == "control"
+            http_blocked_tools: set[str] = set()
+            if not http_allow_destructive:
+                http_blocked_tools.update(config.safety.confirm_tools)
+                if config.safety.confirm_pointer:
+                    http_blocked_tools.update({"click_at", "drag_mouse", "run_vision_motor"})
             try:
                 auth_token = load_auth_token(auth_token_file=args.auth_token_file)
                 tls_certfile, tls_keyfile = validate_http_listener_security(
@@ -782,10 +792,10 @@ def main(argv: list[str] | None = None) -> int:
                     path=args.path,
                     tls_certfile=tls_certfile,
                     tls_keyfile=tls_keyfile,
-                    allowed_origins=set(args.allowed_origin or ()),
+                    allowed_hosts=set(args.allowed_host or ()),
                     dry_run=dry_run,
                     allow_destructive=http_allow_destructive,
-                    blocked_tools=blocked_tools,
+                    blocked_tools=http_blocked_tools,
                     audit_logger=audit_logger,
                 )
             )

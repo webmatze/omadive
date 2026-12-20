@@ -6,10 +6,16 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import socket
+import ssl
+import subprocess
+import time
+from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 import uvicorn
 from mcp.client.session import ClientSession
@@ -18,6 +24,7 @@ from mcp.shared.memory import create_client_server_memory_streams
 
 from omadive.audit import AuditLogger, read_audit_history
 from omadive.cli import build_parser, main as cli_main
+from omadive.config import OmadiveConfig, SafetyConfig
 from omadive.mcp_server import (
     MCP_HTTP_AUTH_TOKEN_ENV,
     create_mcp_http_app,
@@ -30,6 +37,49 @@ from omadive.tools import ToolRisk, create_default_registry
 from omadive.tools import hyprland as hypr_mod
 
 TEST_BEARER_TOKEN = "omadive-test-token-0123456789abcdef0123456789abcdef"
+
+
+@contextlib.asynccontextmanager
+async def _serve_asgi_app(
+    app: Any,
+    *,
+    host: str = "127.0.0.1",
+    ssl_certfile: str | None = None,
+    ssl_keyfile: str | None = None,
+) -> AsyncIterator[str]:
+    """Bind an ephemeral loopback socket race-free and serve *app* with a bounded startup wait."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, 0))
+    sock.listen(16)
+    port = sock.getsockname()[1]
+
+    config = uvicorn.Config(
+        app,
+        host=host,
+        port=port,
+        log_level="error",
+        ssl_certfile=ssl_certfile,
+        ssl_keyfile=ssl_keyfile,
+    )
+    server = uvicorn.Server(config)
+    server_task = asyncio.create_task(server.serve(sockets=[sock]))
+    deadline = time.monotonic() + 5.0
+    try:
+        while not server.started:
+            if server_task.done():
+                exc = server_task.exception()
+                raise RuntimeError(f"uvicorn server exited before startup: {exc!r}")
+            if time.monotonic() > deadline:
+                raise TimeoutError("Timed out waiting for uvicorn test server to start.")
+            await asyncio.sleep(0.02)
+        scheme = "https" if ssl_certfile else "http"
+        yield f"{scheme}://{host}:{port}/mcp"
+    finally:
+        server.should_exit = True
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(server_task, timeout=5.0)
+        sock.close()
 
 
 async def _call_asgi_http(
@@ -87,11 +137,15 @@ def test_mcp_http_requires_strong_token_and_tls_for_non_loopback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Weak or missing tokens fail closed
-    with pytest.raises(ValueError, match="strong Bearer auth token"):
+    # Weak, low-entropy, non-ASCII, or whitespace tokens fail closed
+    with pytest.raises(ValueError, match="printable-ASCII Bearer auth token"):
         create_mcp_http_app(auth_token="too-short")
-    with pytest.raises(ValueError, match="strong Bearer auth token"):
-        create_mcp_http_app(auth_token="a" * 32 + " bad-space")
+    with pytest.raises(ValueError, match="printable-ASCII Bearer auth token"):
+        create_mcp_http_app(auth_token="a" * 32)
+    with pytest.raises(ValueError, match="printable-ASCII Bearer auth token"):
+        create_mcp_http_app(auth_token="ä" + "0123456789abcdef0123456789abcdef")
+    with pytest.raises(ValueError, match="printable-ASCII Bearer auth token"):
+        create_mcp_http_app(auth_token="0123456789abcdef0123456789abcdef bad")
 
     # Token file permissions check (must be owner-only 0600)
     token_file = tmp_path / "mcp.token"
@@ -108,6 +162,7 @@ def test_mcp_http_requires_strong_token_and_tls_for_non_loopback(
 
     # Loopback host detection
     assert is_loopback_host("127.0.0.1")
+    assert is_loopback_host("127.0.0.2")
     assert is_loopback_host("::1")
     assert is_loopback_host("[::1]")
     assert is_loopback_host("localhost")
@@ -122,15 +177,19 @@ def test_mcp_http_requires_strong_token_and_tls_for_non_loopback(
         with pytest.raises(ValueError, match="Refusing to bind non-loopback"):
             validate_http_listener_security(host=remote_host)
 
-    # Partial TLS args fail closed
+    # Partial TLS args and loose private key perms fail closed
     cert = tmp_path / "cert.pem"
     key = tmp_path / "key.pem"
     cert.write_text("dummy-cert", encoding="utf-8")
     key.write_text("dummy-key", encoding="utf-8")
+    os.chmod(key, 0o644)
     with pytest.raises(ValueError, match="provided together"):
         validate_http_listener_security(host="0.0.0.0", tls_certfile=cert)
+    with pytest.raises(ValueError, match="group/world-accessible"):
+        validate_http_listener_security(host="0.0.0.0", tls_certfile=cert, tls_keyfile=key)
 
-    # Non-loopback with cert + key succeeds
+    # Non-loopback with cert + 0600 key succeeds
+    os.chmod(key, 0o600)
     assert validate_http_listener_security(
         host="0.0.0.0",
         tls_certfile=cert,
@@ -147,17 +206,21 @@ def test_mcp_http_requires_strong_token_and_tls_for_non_loopback(
 
 
 @pytest.mark.asyncio
-async def test_mcp_http_asgi_auth_origin_and_host_gates() -> None:
+async def test_mcp_http_asgi_auth_origin_host_and_audit_gates(tmp_path: Path) -> None:
+    audit_path = tmp_path / "auth_audit.jsonl"
+    audit_logger = AuditLogger(audit_path, enabled=True)
     app = create_mcp_http_app(
         path="/mcp",
         auth_token=TEST_BEARER_TOKEN,
-        host="127.0.0.1",
+        host="127.0.0.2",
+        allowed_hosts={"mcp.local"},
+        audit_logger=audit_logger,
     )
 
     # 1. Missing Authorization header -> 401 with WWW-Authenticate
     status, headers, body = await _call_asgi_http(
         app,
-        headers=[(b"host", b"127.0.0.1:8765")],
+        headers=[(b"host", b"127.0.0.2:8765")],
     )
     assert status == 401
     assert "bearer" in headers.get("www-authenticate", "").lower()
@@ -173,39 +236,71 @@ async def test_mcp_http_asgi_auth_origin_and_host_gates() -> None:
     )
     assert status == 401
 
-    # 3. Wrong Bearer token -> 403
-    status, _, body = await _call_asgi_http(
+    # 3. Wrong Bearer token -> 401 with WWW-Authenticate (RFC 6750)
+    bad_token = "wrong-token-0123456789abcdef0123456789abcdef"
+    status, headers, body = await _call_asgi_http(
         app,
         headers=[
             (b"host", b"127.0.0.1:8765"),
-            (b"authorization", b"Bearer wrong-token-0123456789abcdef0123456789abcdef"),
+            (b"authorization", f"Bearer {bad_token}".encode("ascii")),
         ],
     )
-    assert status == 403
+    assert status == 401
+    assert 'error="invalid_token"' in headers.get("www-authenticate", "")
     assert json.loads(body)["error"] == "invalid_token"
 
-    # 4. Cross-origin request rejected even with valid Bearer token -> 403
-    status, _, body = await _call_asgi_http(
-        app,
-        headers=[
-            (b"host", b"127.0.0.1:8765"),
-            (b"origin", b"https://evil.example"),
-            (b"authorization", f"Bearer {TEST_BEARER_TOKEN}".encode("utf-8")),
-        ],
-    )
-    assert status == 403
-    assert json.loads(body)["error"] == "forbidden_origin"
+    # 4. Any Origin header (including same-origin) rejected even with valid Bearer token -> 403
+    for origin in (b"https://evil.example", b"http://127.0.0.2:8765"):
+        status, _, body = await _call_asgi_http(
+            app,
+            headers=[
+                (b"host", b"127.0.0.2:8765"),
+                (b"origin", origin),
+                (b"authorization", f"Bearer {TEST_BEARER_TOKEN}".encode("ascii")),
+            ],
+        )
+        assert status == 403
+        assert json.loads(body)["error"] == "forbidden_origin"
 
     # 5. DNS-rebinding Host header rejected even with valid Bearer token -> 403
     status, _, body = await _call_asgi_http(
         app,
         headers=[
             (b"host", b"evil-rebind.example:8765"),
-            (b"authorization", f"Bearer {TEST_BEARER_TOKEN}".encode("utf-8")),
+            (b"authorization", f"Bearer {TEST_BEARER_TOKEN}".encode("ascii")),
         ],
     )
     assert status == 403
     assert json.loads(body)["error"] == "forbidden_host"
+
+    # 6. Explicit --allowed-host passes the Host gate (and gets 401 without token, not 403)
+    status, _, body = await _call_asgi_http(
+        app,
+        headers=[(b"host", b"mcp.local:8765")],
+    )
+    assert status == 401
+    assert json.loads(body)["error"] == "authentication_required"
+
+    # 7. Non-loopback app skips loopback Host restriction (401 without token, not 403)
+    remote_app = create_mcp_http_app(
+        path="/mcp",
+        auth_token=TEST_BEARER_TOKEN,
+        host="0.0.0.0",
+    )
+    status, _, body = await _call_asgi_http(
+        remote_app,
+        headers=[(b"host", b"desktop.tailnet.ts.net:8765")],
+    )
+    assert status == 401
+    assert json.loads(body)["error"] == "authentication_required"
+
+    # 8. Auth rejections are recorded in the audit log without leaking presented tokens
+    entries = read_audit_history(audit_path, limit=20)
+    assert len(entries) >= 6
+    assert all(e["source"] == "mcp_http_auth" and e["ok"] is False for e in entries)
+    raw_audit = audit_path.read_text(encoding="utf-8")
+    assert bad_token not in raw_audit
+    assert TEST_BEARER_TOKEN not in raw_audit
 
 
 def test_mcp_cli_defaults_to_stdio_and_fails_closed_for_insecure_http(
@@ -221,13 +316,34 @@ def test_mcp_cli_defaults_to_stdio_and_fails_closed_for_insecure_http(
     monkeypatch.delenv(MCP_HTTP_AUTH_TOKEN_ENV, raising=False)
     rc = cli_main(["mcp", "--transport", "http"])
     assert rc == 2
-    assert "strong Bearer auth token" in capsys.readouterr().err
+    assert "printable-ASCII Bearer auth token" in capsys.readouterr().err
 
     # Non-loopback without TLS returns exit code 2 even with valid token
     monkeypatch.setenv(MCP_HTTP_AUTH_TOKEN_ENV, TEST_BEARER_TOKEN)
     rc = cli_main(["mcp", "--transport", "http", "--host", "0.0.0.0"])
     assert rc == 2
     assert "Refusing to bind non-loopback" in capsys.readouterr().err
+
+    # safety.mode = "permissive" does NOT grant allow_destructive over HTTP without --allow-destructive
+    captured: dict[str, Any] = {}
+
+    async def fake_run_mcp_http(**kwargs: Any) -> None:
+        captured.update(kwargs)
+
+    permissive_cfg = OmadiveConfig(safety=SafetyConfig(mode="permissive", confirm_tools=["type_text"]))
+    monkeypatch.setattr("omadive.cli.load_config", lambda *_a, **_kw: permissive_cfg)
+    monkeypatch.setattr("omadive.mcp_server.run_mcp_http", fake_run_mcp_http)
+
+    rc = cli_main(["mcp", "--transport", "http", "--http-scope", "control"])
+    assert rc == 0
+    assert captured["allow_destructive"] is False
+    assert "type_text" in captured["blocked_tools"]
+
+    captured.clear()
+    rc = cli_main(["mcp", "--transport", "http", "--http-scope", "control", "--allow-destructive"])
+    assert rc == 0
+    assert captured["allow_destructive"] is True
+    assert captured["blocked_tools"] == set()
 
 
 @pytest.mark.asyncio
@@ -247,10 +363,6 @@ async def test_mcp_http_end_to_end_authenticated_scope_enforcement(
 
     monkeypatch.setattr(hypr_mod, "run_subprocess", fake_run)
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-
     registry = create_default_registry()
     app = create_mcp_http_app(
         registry,
@@ -259,14 +371,8 @@ async def test_mcp_http_end_to_end_authenticated_scope_enforcement(
         host="127.0.0.1",
         path="/mcp",
     )
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    server_task = asyncio.create_task(server.serve())
-    while not server.started:
-        await asyncio.sleep(0.02)
 
-    try:
-        url = f"http://127.0.0.1:{port}/mcp"
-
+    async with _serve_asgi_app(app) as url:
         # Unauthenticated HTTP client is blocked with 401 before touching MCP
         async with create_mcp_http_client() as raw_client:
             unauth = await raw_client.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
@@ -295,6 +401,12 @@ async def test_mcp_http_end_to_end_authenticated_scope_enforcement(
                     assert ws_res.structured_content is not None
                     assert ws_res.structured_content["ok"] is True
 
+                    # Unknown tool reports unknown (not masked as authorization error)
+                    unk_res = await session.call_tool("definitely_nonexistent_tool", {})
+                    assert unk_res.is_error
+                    assert unk_res.structured_content is not None
+                    assert "unknown tool" in unk_res.structured_content["error"].lower()
+
                     # Mutating tool is rejected by scope authorization and never dispatches hyprctl
                     before_count = len(dispatched)
                     mut_res = await session.call_tool("switch_workspace", {"target": "2"})
@@ -302,13 +414,10 @@ async def test_mcp_http_end_to_end_authenticated_scope_enforcement(
                     assert mut_res.structured_content is not None
                     assert "not authorized" in mut_res.structured_content["error"].lower()
                     assert len(dispatched) == before_count
-    finally:
-        server.should_exit = True
-        await server_task
 
 
 @pytest.mark.asyncio
-async def test_mcp_http_control_scope_allows_safe_mutations_but_blocks_destructive(
+async def test_mcp_http_control_scope_and_destructive_opt_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     dispatched: list[list[str]] = []
@@ -319,24 +428,15 @@ async def test_mcp_http_control_scope_allows_safe_mutations_but_blocks_destructi
 
     monkeypatch.setattr(hypr_mod, "run_subprocess", fake_run)
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-
-    app = create_mcp_http_app(
+    # 1. control without allow_destructive: allows ACTION, rejects DESTRUCTIVE with accurate hint
+    app_control = create_mcp_http_app(
         create_default_registry(),
         auth_token=TEST_BEARER_TOKEN,
         http_scope="control",
         host="127.0.0.1",
         path="/mcp",
     )
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    server_task = asyncio.create_task(server.serve())
-    while not server.started:
-        await asyncio.sleep(0.02)
-
-    try:
-        url = f"http://127.0.0.1:{port}/mcp"
+    async with _serve_asgi_app(app_control) as url:
         async with create_mcp_http_client(
             headers={"Authorization": f"Bearer {TEST_BEARER_TOKEN}"}
         ) as authed_http:
@@ -348,14 +448,115 @@ async def test_mcp_http_control_scope_allows_safe_mutations_but_blocks_destructi
                     assert not ok_res.is_error
                     assert ["hyprctl", "dispatch", 'hl.dsp.focus({ workspace = "3" })'] in dispatched
 
-                    # Destructive tools remain denied unless explicitly opted in
                     dest_res = await session.call_tool("close_window", {})
                     assert dest_res.is_error
                     assert dest_res.structured_content is not None
-                    assert "not authorized" in dest_res.structured_content["error"].lower()
-    finally:
-        server.should_exit = True
-        await server_task
+                    err = dest_res.structured_content["error"]
+                    assert "not authorized" in err.lower()
+                    assert "--allow-destructive" in err
+
+    # 2. control WITH allow_destructive=True: allows DESTRUCTIVE
+    app_destructive = create_mcp_http_app(
+        create_default_registry(),
+        auth_token=TEST_BEARER_TOKEN,
+        http_scope="control",
+        allow_destructive=True,
+        host="127.0.0.1",
+        path="/mcp",
+    )
+    async with _serve_asgi_app(app_destructive) as url:
+        async with create_mcp_http_client(
+            headers={"Authorization": f"Bearer {TEST_BEARER_TOKEN}"}
+        ) as authed_http:
+            async with streamable_http_client(url, http_client=authed_http) as streams:
+                read_stream, write_stream = streams[0], streams[1]
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    dest_ok = await session.call_tool("close_window", {})
+                    assert not dest_ok.is_error
+                    assert ["hyprctl", "dispatch", "hl.dsp.window.close()"] in dispatched
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl CLI not installed")
+async def test_mcp_http_real_tls_end_to_end(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cert_path = tmp_path / "server.crt"
+    key_path = tmp_path / "server.key"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(cert_path),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    os.chmod(key_path, 0o600)
+
+    # Confirm non-loopback validation accepts the real cert/key pair
+    assert validate_http_listener_security(
+        host="0.0.0.0",
+        tls_certfile=cert_path,
+        tls_keyfile=key_path,
+    ) == (str(cert_path), str(key_path))
+
+    async def fake_run(cmd: list[str], **_kwargs: Any) -> tuple[int, str, str]:
+        if cmd[:2] == ["hyprctl", "-j"] and cmd[2] == "workspaces":
+            return 0, json.dumps([{"id": 1, "name": "1", "monitor": "DP-1", "windows": 0}]), ""
+        if cmd[:2] == ["hyprctl", "-j"] and cmd[2] == "activeworkspace":
+            return 0, json.dumps({"id": 1, "name": "1"}), ""
+        return 0, "ok", ""
+
+    monkeypatch.setattr(hypr_mod, "run_subprocess", fake_run)
+
+    app = create_mcp_http_app(
+        create_default_registry(),
+        auth_token=TEST_BEARER_TOKEN,
+        http_scope="read",
+        host="127.0.0.1",
+        path="/mcp",
+    )
+    ssl_ctx = ssl.create_default_context(cafile=str(cert_path))
+
+    async with _serve_asgi_app(
+        app,
+        host="127.0.0.1",
+        ssl_certfile=str(cert_path),
+        ssl_keyfile=str(key_path),
+    ) as url:
+        assert url.startswith("https://")
+        async with httpx2.AsyncClient(verify=ssl_ctx) as raw_https:
+            unauth = await raw_https.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            assert unauth.status_code == 401
+
+        async with httpx2.AsyncClient(
+            headers={"Authorization": f"Bearer {TEST_BEARER_TOKEN}"},
+            verify=ssl_ctx,
+        ) as authed_https:
+            async with streamable_http_client(url, http_client=authed_https) as streams:
+                read_stream, write_stream = streams[0], streams[1]
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    ws_res = await session.call_tool("list_workspaces", {})
+                    assert not ws_res.is_error
+                    assert ws_res.structured_content is not None
+                    assert ws_res.structured_content["ok"] is True
 
 
 @pytest.mark.asyncio

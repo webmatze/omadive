@@ -3,7 +3,7 @@
 Supports both:
 - stdio transport (`omadive mcp`, default) for Claude Code, Gemini CLI, Antigravity, Cursor, etc.
 - Authenticated Streamable HTTP transport (`omadive mcp --transport http`) requiring a Bearer token,
-  explicit authorization scope (`read` by default, or `control`), Origin/Host validation, and TLS
+  explicit authorization scope (`read` by default, or `control`), Host/Origin rejection, and TLS
   for any non-loopback listener.
 """
 
@@ -38,9 +38,9 @@ from omadive.tools import ToolRegistry, ToolRisk, create_default_registry
 
 MCP_HTTP_AUTH_TOKEN_ENV = "OMADIVE_MCP_AUTH_TOKEN"
 MIN_AUTH_TOKEN_LENGTH = 32
+MIN_AUTH_TOKEN_UNIQUE_CHARS = 8
 MCPHttpScope = Literal["read", "control"]
 VALID_HTTP_SCOPES = frozenset({"read", "control"})
-_LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 
 RESOURCES: list[tuple[str, str, str, str]] = [
     (
@@ -130,24 +130,34 @@ def create_mcp_server(
         res_image_bytes: bytes | None = None
         res_image_mime = "image/jpeg"
         spec = reg.get(params.name)
-        if authorized_risks is not None and (spec is None or spec.risk not in authorized_risks):
+        if spec is None:
             payload: dict[str, Any] = {
                 "ok": False,
                 "tool": params.name,
-                "error": (
-                    f"Tool '{params.name}' is not authorized for the active MCP scope. "
-                    "Start with --http-scope control to authorize non-destructive desktop actions."
-                ),
+                "error": f"Unknown tool '{params.name}'.",
             }
             res_ok = False
             res_error: str | None = payload["error"]
+        elif authorized_risks is not None and spec.risk not in authorized_risks:
+            if spec.risk == ToolRisk.DESTRUCTIVE:
+                scope_hint = "Pass --http-scope control --allow-destructive to authorize destructive tools."
+            else:
+                scope_hint = "Start with --http-scope control to authorize desktop actions."
+            payload = {
+                "ok": False,
+                "tool": params.name,
+                "error": f"Tool '{params.name}' is not authorized for the active MCP scope. {scope_hint}",
+            }
+            res_ok = False
+            res_error = payload["error"]
         elif params.name in blocked_set and not dry_run:
             payload = {
                 "ok": False,
                 "tool": params.name,
                 "error": (
                     f"Tool '{params.name}' is blocked over MCP by safety.confirm_tools policy. "
-                    "Pass --allow-destructive or set safety.mode = 'permissive' to allow it."
+                    "Pass --allow-destructive (with --http-scope control for HTTP) "
+                    "or set safety.mode = 'permissive' (stdio only) to allow it."
                 ),
             }
             res_ok = False
@@ -288,16 +298,37 @@ def is_loopback_host(host: str) -> bool:
 
 
 def validate_auth_token(token: str | None) -> str:
-    """Validate that an MCP HTTP Bearer auth token is present and strong."""
+    """Validate that an MCP HTTP Bearer auth token is present, printable ASCII, and non-trivial."""
     cleaned = (token or "").strip()
-    if len(cleaned) < MIN_AUTH_TOKEN_LENGTH or any(ch.isspace() for ch in cleaned):
+    if (
+        len(cleaned) < MIN_AUTH_TOKEN_LENGTH
+        or not cleaned.isascii()
+        or any(ord(ch) < 0x21 or ord(ch) > 0x7E for ch in cleaned)
+        or len(set(cleaned)) < MIN_AUTH_TOKEN_UNIQUE_CHARS
+    ):
         raise ValueError(
-            f"MCP HTTP transport requires a strong Bearer auth token "
-            f"(>= {MIN_AUTH_TOKEN_LENGTH} non-whitespace characters) via "
-            f"{MCP_HTTP_AUTH_TOKEN_ENV} or --auth-token-file. "
+            f"MCP HTTP transport requires a strong printable-ASCII Bearer auth token "
+            f"(>= {MIN_AUTH_TOKEN_LENGTH} chars, >= {MIN_AUTH_TOKEN_UNIQUE_CHARS} distinct characters, "
+            f"no whitespace) via {MCP_HTTP_AUTH_TOKEN_ENV} or --auth-token-file. "
             "Example: export OMADIVE_MCP_AUTH_TOKEN=$(openssl rand -hex 32)"
         )
     return cleaned
+
+
+def _check_private_file_permissions(file_path: Path, label: str) -> None:
+    if os.name != "posix":
+        return
+    st = file_path.stat()
+    if st.st_uid != os.getuid():
+        raise ValueError(
+            f"{label} '{file_path}' must be owned by the current user (uid {os.getuid()}, found {st.st_uid})."
+        )
+    mode = stat.S_IMODE(st.st_mode)
+    if mode & 0o077:
+        raise ValueError(
+            f"{label} '{file_path}' must not be group/world-accessible "
+            f"(found mode {oct(mode)}; run `chmod 600 {file_path}`)."
+        )
 
 
 def load_auth_token(
@@ -312,13 +343,7 @@ def load_auth_token(
         token_path = Path(auth_token_file).expanduser()
         if not token_path.is_file():
             raise ValueError(f"MCP auth token file does not exist: {token_path}")
-        if os.name == "posix":
-            mode = stat.S_IMODE(token_path.stat().st_mode)
-            if mode & 0o077:
-                raise ValueError(
-                    f"MCP auth token file '{token_path}' must not be group/world-accessible "
-                    f"(found mode {oct(mode)}; run `chmod 600 {token_path}`)."
-                )
+        _check_private_file_permissions(token_path, "MCP auth token file")
         return validate_auth_token(token_path.read_text(encoding="utf-8"))
     return validate_auth_token(os.environ.get(MCP_HTTP_AUTH_TOKEN_ENV))
 
@@ -355,6 +380,7 @@ def validate_http_listener_security(
         raise ValueError(f"TLS certificate file not found: {cert_path}")
     if not key_path.is_file():
         raise ValueError(f"TLS private key file not found: {key_path}")
+    _check_private_file_permissions(key_path, "TLS private key file")
     return str(cert_path), str(key_path)
 
 
@@ -378,7 +404,7 @@ def _parse_host_header(host_header: str) -> str | None:
 
 
 class _MCPHttpAuthMiddleware:
-    """Fail-closed ASGI authentication, Origin/Host, and scope middleware for Streamable HTTP."""
+    """Fail-closed ASGI authentication, Host/Origin defense, and scope middleware for Streamable HTTP."""
 
     def __init__(
         self,
@@ -387,24 +413,51 @@ class _MCPHttpAuthMiddleware:
         expected_token: str,
         http_scope: MCPHttpScope,
         loopback_only_hosts: bool,
-        allowed_origins: set[str],
+        allowed_hosts: set[str],
+        audit_logger: AuditLogger | None = None,
     ) -> None:
         self.app = app
-        self._expected_token_bytes = expected_token.encode("utf-8")
+        self._expected_token_bytes = expected_token.encode("ascii")
         self._http_scope = http_scope
         self._loopback_only_hosts = loopback_only_hosts
-        self._allowed_origins = {o.strip().rstrip("/").lower() for o in allowed_origins if o.strip()}
+        self._allowed_hosts = {
+            parsed
+            for raw in allowed_hosts
+            if (parsed := _parse_host_header(raw)) is not None
+        }
+        self._audit_logger = audit_logger
+
+    def _audit_rejection(self, scope: Scope, *, reason: str, status_code: int) -> None:
+        if self._audit_logger is None:
+            return
+        method = str(scope.get("method") or "UNKNOWN")
+        path = str(scope.get("path") or "")
+        client = scope.get("client")
+        client_host = client[0] if isinstance(client, (list, tuple)) and client else "unknown"
+        self._audit_logger.record(
+            source="mcp_http_auth",
+            provider="mcp",
+            model="http_middleware",
+            command=f"{method} {path} from {client_host}",
+            actions=[{"ok": False, "status": status_code, "error": reason}],
+            ok=False,
+            error=reason,
+            duration_ms=0,
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
 
-        # 1. DNS-rebinding defense for loopback listeners
+        # 1. DNS-rebinding defense for loopback listeners (allows any loopback host + explicit --allowed-host)
         if self._loopback_only_hosts:
             raw_host = _extract_header(scope, b"host")
             parsed_host = _parse_host_header(raw_host) if raw_host else None
-            if parsed_host not in _LOOPBACK_HOSTNAMES:
+            if parsed_host is None or (
+                not is_loopback_host(parsed_host) and parsed_host not in self._allowed_hosts
+            ):
+                self._audit_rejection(scope, reason="forbidden_host", status_code=403)
                 resp = JSONResponse(
                     {"error": "forbidden_host", "detail": "Host header not permitted for loopback MCP server."},
                     status_code=403,
@@ -412,21 +465,20 @@ class _MCPHttpAuthMiddleware:
                 await resp(scope, receive, send)
                 return
 
-        # 2. Browser cross-origin (CSRF / DNS-rebinding) defense
-        origin = _extract_header(scope, b"origin")
-        if origin is not None:
-            normalized_origin = origin.rstrip("/").lower()
-            if normalized_origin not in self._allowed_origins:
-                resp = JSONResponse(
-                    {"error": "forbidden_origin", "detail": "Cross-origin requests are not authorized."},
-                    status_code=403,
-                )
-                await resp(scope, receive, send)
-                return
+        # 2. Browser Origin defense (rejects all requests carrying a browser Origin header; no CORS)
+        if _extract_header(scope, b"origin") is not None:
+            self._audit_rejection(scope, reason="forbidden_origin", status_code=403)
+            resp = JSONResponse(
+                {"error": "forbidden_origin", "detail": "Browser Origin requests are not permitted."},
+                status_code=403,
+            )
+            await resp(scope, receive, send)
+            return
 
-        # 3. Mandatory constant-time Bearer token authentication
+        # 3. Mandatory constant-time Bearer token authentication (RFC 6750 -> 401 on missing/invalid)
         auth_header = _extract_header(scope, b"authorization")
         if not auth_header:
+            self._audit_rejection(scope, reason="authentication_required", status_code=401)
             resp = JSONResponse(
                 {"error": "authentication_required", "detail": "Bearer authentication is required."},
                 status_code=401,
@@ -437,6 +489,7 @@ class _MCPHttpAuthMiddleware:
 
         parts = auth_header.split(None, 1)
         if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            self._audit_rejection(scope, reason="authentication_required", status_code=401)
             resp = JSONResponse(
                 {"error": "authentication_required", "detail": "Expected Authorization: Bearer <token>."},
                 status_code=401,
@@ -445,11 +498,17 @@ class _MCPHttpAuthMiddleware:
             await resp(scope, receive, send)
             return
 
-        presented_bytes = parts[1].strip().encode("utf-8")
+        presented = parts[1].strip()
+        try:
+            presented_bytes = presented.encode("ascii")
+        except UnicodeEncodeError:
+            presented_bytes = b""
         if not hmac.compare_digest(presented_bytes, self._expected_token_bytes):
+            self._audit_rejection(scope, reason="invalid_token", status_code=401)
             resp = JSONResponse(
                 {"error": "invalid_token", "detail": "Invalid Bearer token."},
-                status_code=403,
+                status_code=401,
+                headers={"WWW-Authenticate": 'Bearer realm="omadive-mcp", error="invalid_token"'},
             )
             await resp(scope, receive, send)
             return
@@ -481,7 +540,7 @@ def create_mcp_http_app(
     auth_token: str,
     http_scope: MCPHttpScope = "read",
     host: str = "127.0.0.1",
-    allowed_origins: set[str] | None = None,
+    allowed_hosts: set[str] | None = None,
     dry_run: bool = False,
     allow_destructive: bool = False,
     blocked_tools: set[str] | None = None,
@@ -502,13 +561,20 @@ def create_mcp_http_app(
     session_manager = StreamableHTTPSessionManager(app=server, stateless=True)
 
     async def handle_streamable_http(scope: Scope, receive: Receive, send: Send) -> None:
-        # Defense-in-depth: fail closed unless auth middleware verified the principal
+        # Defense-in-depth: fail closed unless auth middleware verified both principal and scope
         auth_ctx = scope.get("omadive_auth")
         if not isinstance(auth_ctx, dict) or auth_ctx.get("authenticated") is not True:
             resp = JSONResponse(
                 {"error": "authentication_required", "detail": "Authenticated MCP principal required."},
                 status_code=401,
                 headers={"WWW-Authenticate": 'Bearer realm="omadive-mcp"'},
+            )
+            await resp(scope, receive, send)
+            return
+        if auth_ctx.get("scope") != http_scope:
+            resp = JSONResponse(
+                {"error": "insufficient_scope", "detail": "Authenticated MCP principal scope mismatch."},
+                status_code=403,
             )
             await resp(scope, receive, send)
             return
@@ -527,7 +593,8 @@ def create_mcp_http_app(
                 expected_token=validated_token,
                 http_scope=http_scope,
                 loopback_only_hosts=is_loopback_host(host),
-                allowed_origins=set(allowed_origins or ()),
+                allowed_hosts=set(allowed_hosts or ()),
+                audit_logger=audit_logger,
             )
         ],
         lifespan=lifespan,
@@ -544,7 +611,7 @@ async def run_mcp_http(
     path: str = "/mcp",
     tls_certfile: str | Path | None = None,
     tls_keyfile: str | Path | None = None,
-    allowed_origins: set[str] | None = None,
+    allowed_hosts: set[str] | None = None,
     dry_run: bool = False,
     allow_destructive: bool = False,
     blocked_tools: set[str] | None = None,
@@ -561,7 +628,7 @@ async def run_mcp_http(
         auth_token=auth_token,
         http_scope=http_scope,
         host=host,
-        allowed_origins=allowed_origins,
+        allowed_hosts=allowed_hosts,
         dry_run=dry_run,
         allow_destructive=allow_destructive,
         blocked_tools=blocked_tools,
