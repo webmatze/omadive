@@ -115,7 +115,7 @@ Giving an AI access to your desktop only works if **you** stay 100% in control a
 - **Microphone Off by Default:** In Push-to-Talk mode, PipeWire capture does not even start until you hold your PTT key (`F9` or `ALT + SPACE`). Accidental taps (`< 350 ms`) and silent holds are discarded locally — **0 bytes ever leave your machine.**
 - **Instant Physical Mouse Takeover:** Move your physical mouse at any moment during a drag or vision-motor run and Omadive immediately aborts, releases held buttons, and returns control to you.
 - **Hardware-Gated Top-Bar Approval:** Destructive actions (`close_window`, `handoff_coding_task`, and optionally pointer clicks via `confirm_pointer = true`) pause and turn the top-bar icon **Orange** with pinned target details — **Left-click** (or `omadive confirm`) to approve, **Right-click** (or `omadive reject`) to deny.
-- **Dry-Run, Visual Preview & Instant Kill-Switch:** Plan safely with `omadive --dry-run`, preview click/motor targets on a click-through overlay with `omadive --show` without clicking, abort anything mid-flight with `SUPER + Escape` / middle-click / `omadive abort`, and keep vision-motor worker keyboard injection disabled by default (`allow_keyboard = false`).
+- **Dry-Run, Visual Preview & Instant Kill-Switch:** Plan safely with `omadive --dry-run`, preview click/motor targets on a click-through overlay with `omadive --show` without clicking, abort anything mid-flight with `SUPER + F9` / middle-click / `omadive abort`, and keep vision-motor worker keyboard injection disabled by default (`allow_keyboard = false`).
 - **Rotating Local Audit Log:** Every tool execution, decision, and approval is logged locally (`omadive history -n 20`) with automatic log rotation.
 
 ---
@@ -163,14 +163,19 @@ uv sync --locked --no-dev && \
 ln -sf "$PWD/.venv/bin/omadive" ~/.local/bin/omadive
 ```
 
-### 2. Guided Setup (Recommended)
+### 2. One-Command Guided Setup (Recommended — Zero API Keys)
+
+By default, Omadive uses **`provider = "auto"`** and **`stt_provider = "auto"`**: it picks a running local or paired-Tailnet **`omarchy models`** server (or the Omarchy model you name in `model`, started if needed), then any cloud API key (`GEMINI_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`), then local Ollama, then an installed-but-stopped Omarchy model (started on demand) — with zero manual config files to edit. A pinned `model` such as `gpt-4.1` selects its own vendor when that key is set, and a reachable `base_url` always wins (contacted without an API key; set `provider` explicitly if it needs one).
 
 ```bash
-# Installs & enables the Omarchy bar plugin, creates starter config/.env,
-# optionally downloads a local whisper model & installs the systemd user service:
-omadive setup --download-whisper turbo --install-service
+# Sets up local Omarchy text + voice models (via `omarchy models`), installs & enables
+# the top-bar plugin, adds F9 Push-to-Talk binds to ~/.config/hypr/bindings.lua,
+# and installs the systemd user service:
+omadive setup --setup-omarchy --install-bindings --install-service
 omarchy-restart-shell
 ```
+
+*(Already using a cloud API key or existing `omarchy models`? Just run `omadive setup --install-bindings --install-service` — Omadive auto-detects what you already have!)*
 
 <details>
 <summary>Or install step by step manually / build the Arch package (`packaging/PKGBUILD`)</summary>
@@ -183,7 +188,10 @@ makepkg -si
 # Option B: Configure manually from the verified release directory
 mkdir -p ~/.config/omadive
 cp .env.example ~/.config/omadive/.env
-# Edit ~/.config/omadive/.env and set GEMINI_API_KEY=... (or skip for local Ollama / omarchy models)
+# Optional: edit ~/.config/omadive/.env to add GEMINI_API_KEY=... (not needed if using `omarchy models` or Ollama)
+
+# Optional: download a standalone whisper.cpp GGML model instead of `omarchy voice setup`
+omadive setup --download-whisper turbo
 
 # Install & enable the Omarchy top-bar icon from the verified release checkout
 omadive install-plugin --enable
@@ -195,30 +203,27 @@ omadive doctor
 
 </details>
 
-### 3. Add Push-to-Talk & Kill-Switch to `~/.config/hypr/hyprland.lua`
+### 3. Push-to-Talk & Kill-Switch (`~/.config/hypr/bindings.lua`)
+
+`omadive setup --install-bindings` adds this block automatically (using `F9` / `SUPER + F9`, which Omarchy leaves free by default; if you already bind them in `~/.config/hypr/*.lua`, it lists those lines and skips) and registers it in Omarchy's `SUPER + K` keybindings menu:
 
 ```lua
--- Option 1: Hold F9 to speak (single key, 100% reliable press + release)
-hl.bind("F9", hl.dsp.exec_cmd("omadive ptt-start"))
-hl.bind("F9", hl.dsp.exec_cmd("omadive ptt-stop"), { release = true })
-
--- Option 2: Hold ALT + SPACE to speak (Spotlight/Skydive feel; release Space first)
-hl.bind("ALT + SPACE", hl.dsp.exec_cmd("omadive ptt-start"))
-hl.bind("ALT + SPACE", hl.dsp.exec_cmd("omadive ptt-stop"), { release = true })
-
--- Optional: Toggle armed state & instant abort (keeps Omadive armed; use `omadive cancel` to also disarm)
-hl.bind("SUPER + V", hl.dsp.exec_cmd("omadive toggle --autostart"))
-hl.bind("SUPER + Escape", hl.dsp.exec_cmd("omadive abort"))
+-- >>> omadive bindings >>>
+o.bind_hold("F9", "Omadive Push-to-Talk", "omadive ptt-start --autostart", "Omadive release", "omadive ptt-stop")
+o.bind("SUPER + F9", "Omadive abort", "omadive abort")
+-- <<< omadive bindings <<<
 ```
 
-Reload Hyprland and check readiness:
+If the daemon isn't running, the first `F9` press only starts and arms it; hold `F9` again to talk.
+
+If you edited `bindings.lua` manually, reload Hyprland and check readiness:
 
 ```bash
 hyprctl reload
 omadive doctor
 ```
 
-*(Tip: If `~/.local/bin` isn't in your Hyprland session `PATH`, use `/home/<your-user>/.local/bin/omadive` in the binds above.)*
+*(Tip: If `~/.local/bin` isn't in your Hyprland session `PATH`, `--install-bindings` automatically writes the full path to `omadive`.)*
 
 ### 4. Top-Bar States & Controls
 

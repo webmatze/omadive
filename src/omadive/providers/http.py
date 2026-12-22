@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -17,6 +18,10 @@ class ProviderHTTPError(RuntimeError):
         self.status = status
         self.url = url
         super().__init__(f"HTTP {status} from {url or 'provider'}: {message}")
+
+
+class ProviderConnectionError(RuntimeError):
+    """Raised when the server is unreachable or drops the connection (not on timeouts: it may still be working)."""
 
 
 def _sync_request(
@@ -42,7 +47,10 @@ def _sync_request(
             err_body = str(exc)
         raise ProviderHTTPError(exc.code, err_body[:500] or exc.reason, url=url) from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"Could not connect to {url}: {exc.reason}") from exc
+        error_type = ProviderConnectionError if isinstance(exc.reason, ConnectionError) else RuntimeError
+        raise error_type(f"Could not connect to {url}: {exc.reason}") from exc
+    except (ConnectionError, http.client.IncompleteRead) as exc:  # dropped while waiting for or reading the response
+        raise ProviderConnectionError(f"Connection to {url} was lost: {exc}") from exc
 
 
 async def post_json(
@@ -87,6 +95,31 @@ async def get_json(
         url,
         method="GET",
         body=None,
+        headers=merged_headers,
+        timeout=timeout,
+    )
+
+
+async def post_bytes(
+    url: str,
+    body: bytes,
+    *,
+    content_type: str = "application/octet-stream",
+    headers: dict[str, str] | None = None,
+    timeout: float = 45.0,
+) -> dict[str, Any]:
+    """Send an async raw-bytes POST request (e.g. `omarchy models` voice `/v1/audio/transcriptions`) and parse JSON."""
+    merged_headers = {
+        "Content-Type": content_type,
+        "Accept": "application/json",
+        "User-Agent": "omadive/0.2",
+        **(headers or {}),
+    }
+    return await asyncio.to_thread(
+        _sync_request,
+        url,
+        method="POST",
+        body=body,
         headers=merged_headers,
         timeout=timeout,
     )

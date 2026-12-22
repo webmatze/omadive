@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import re
@@ -10,7 +11,13 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from omadive.providers.base import LLMProvider, Message, ProviderTurn, ToolCall
-from omadive.providers.http import post_json
+from omadive.providers.http import ProviderConnectionError, post_json
+from omadive.providers.omarchy_models import (
+    COMMAND_LOAD_WAIT_SECONDS,
+    OmarchyModelEndpoint,
+    recover_omarchy_endpoint,
+    run_in_daemon_thread,
+)
 from omadive.tools.registry import ToolSpec
 
 JsonPostFn = Callable[..., Awaitable[dict[str, Any]]]
@@ -227,3 +234,64 @@ class OpenAICompatibleProvider(LLMProvider):
             tool_calls.append(ToolCall(id=call_id, name=fn_name, arguments=args, parse_error=parse_err))
 
         return ProviderTurn(text=text, tool_calls=tool_calls, raw_content=message)
+
+
+class OmarchyModelProvider(OpenAICompatibleProvider):
+    """`omarchy models` text LLM that finds (and restarts) its model again when it stopped after being resolved."""
+
+    def __init__(
+        self,
+        *,
+        endpoint: OmarchyModelEndpoint,
+        recover_fn: Callable[[OmarchyModelEndpoint], OmarchyModelEndpoint] = recover_omarchy_endpoint,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(
+            name="omarchy",
+            base_url=endpoint.endpoint,
+            model=endpoint.model_id,
+            require_api_key=False,
+            **kwargs,
+        )
+        self._endpoint = endpoint
+        self._recover_fn = recover_fn
+        self._lost = False
+        self._recover_task: asyncio.Task[OmarchyModelEndpoint] | None = None
+
+    async def _run_recovery(self, endpoint: OmarchyModelEndpoint) -> OmarchyModelEndpoint:
+        ep = await run_in_daemon_thread(self._recover_fn, endpoint)
+        self._endpoint = ep
+        self.base_url = ep.endpoint.rstrip("/")
+        self.model = ep.model_id
+        # Never send this machine's key to a remote gateway
+        self.api_key = ep.api_key if ep.remote else (ep.api_key or self.api_key)
+        self._lost = False
+        return ep
+
+    async def _recover(self) -> None:
+        if self._recover_task is None or self._recover_task.done():
+            self._recover_task = asyncio.create_task(self._run_recovery(self._endpoint))
+            self._recover_task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        # Wait without cancelling: a slow start continues and the next command joins it
+        done, _ = await asyncio.wait({self._recover_task}, timeout=COMMAND_LOAD_WAIT_SECONDS)
+        if not done:
+            raise RuntimeError("AI model is still loading. Try again when it is ready.")
+        self._recover_task.result()
+
+    async def generate(
+        self,
+        *,
+        system_prompt: str,
+        messages: list[Message],
+        tools: list[ToolSpec],
+    ) -> ProviderTurn:
+        if not self._lost:
+            failed_endpoint = self._endpoint
+            try:
+                return await super().generate(system_prompt=system_prompt, messages=messages, tools=tools)
+            except ProviderConnectionError:
+                if self._endpoint == failed_endpoint:
+                    self._lost = True
+        if self._lost:
+            await self._recover()
+        return await super().generate(system_prompt=system_prompt, messages=messages, tools=tools)

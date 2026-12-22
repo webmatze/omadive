@@ -575,8 +575,9 @@ class DesktopAgent:
                 )
             self.audit.record(
                 source=source,
-                provider=self.config.provider.provider,
-                model=self.config.provider.model,
+                # The backend that actually ran, not the configured one (which may be `auto`)
+                provider=self.llm.name,
+                model=getattr(self.llm, "model", None) or self.config.provider.model,
                 command=command_summary,
                 actions=res.actions,
                 reply=res.reply,

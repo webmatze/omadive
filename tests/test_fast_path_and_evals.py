@@ -394,7 +394,8 @@ def test_setup_command_creates_private_env_preserves_plugin_and_handles_service_
     out = capsys.readouterr().out
     assert "Omadive Setup for Omarchy" in out
     assert "keeping existing install" in out
-    assert "hyprland.lua" in out
+    assert "bindings.lua" in out
+    assert "o.bind_hold" in out
     assert "ptt-start" in out
 
     # Existing plugin was not deleted

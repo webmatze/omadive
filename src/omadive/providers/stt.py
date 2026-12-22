@@ -1,4 +1,4 @@
-"""Speech-to-Text providers: local whisper.cpp, sherpa-onnx (SenseVoice), faster-whisper, and OpenAI Whisper API."""
+"""Speech-to-Text providers: Omarchy Voice, local whisper.cpp, sherpa-onnx (SenseVoice), faster-whisper, and OpenAI Whisper API."""
 
 from __future__ import annotations
 
@@ -17,11 +17,20 @@ from pathlib import Path
 from typing import Any
 
 from omadive.providers.base import STTProvider
-from omadive.providers.http import post_multipart
+from omadive.providers.http import ProviderConnectionError, post_bytes, post_multipart
+from omadive.providers.omarchy_models import (
+    COMMAND_LOAD_WAIT_SECONDS,
+    OmarchyModelEndpoint,
+    discover_omarchy_voice_model,
+    ensure_omarchy_model_running,
+    recover_omarchy_endpoint,
+    run_in_daemon_thread,
+)
 from omadive.tools.registry import run_subprocess
 
 SubprocessFn = Callable[..., Awaitable[tuple[int, str, str]]]
 MultipartPostFn = Callable[..., Awaitable[dict[str, Any]]]
+BytesPostFn = Callable[..., Awaitable[dict[str, Any]]]
 
 # Common non-speech hallucination markers emitted by whisper.cpp / SenseVoice on silence or background noise
 _WHISPER_NOISE_RE = re.compile(
@@ -120,8 +129,8 @@ class WhisperCliSTTProvider(STTProvider):
             hint_dir = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "omadive" / "models"
             raise RuntimeError(
                 "Local Whisper model not found for whisper-cli. "
-                f"Download a ggml model (e.g. ggml-base.bin) to {hint_dir}/ "
-                "or set OMADIVE_WHISPER_MODEL=/path/to/ggml-base.bin."
+                "Run `omarchy voice setup` (recommended on Omarchy) or `omadive setup --download-whisper base`, "
+                f"or place a ggml model in {hint_dir}/ / set OMADIVE_WHISPER_MODEL."
             )
         return found
 
@@ -176,6 +185,135 @@ class WhisperCliSTTProvider(STTProvider):
                 wav_path.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def _wav_to_pcm_s16_mono(audio_bytes: bytes, *, default_sample_rate: int = 16000) -> tuple[bytes, int]:
+    """Extract mono 16-bit signed little-endian PCM and sample rate from WAV bytes (or pass raw PCM through)."""
+    if not audio_bytes:
+        return b"", default_sample_rate
+    if audio_bytes[:4] != b"RIFF":
+        return audio_bytes, default_sample_rate
+    with wave.open(io.BytesIO(audio_bytes), "rb") as wf:
+        sample_rate = wf.getframerate() or default_sample_rate
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        raw_frames = wf.readframes(wf.getnframes())
+    if sampwidth != 2:
+        raise ValueError(f"Unsupported WAV sample width ({sampwidth * 8}-bit); expected 16-bit PCM.")
+    usable = raw_frames[: len(raw_frames) - (len(raw_frames) % (2 * max(1, channels)))]
+    if channels <= 1:
+        return usable, sample_rate
+    pcm = array.array("h")
+    pcm.frombytes(usable)
+    mono = array.array(
+        "h",
+        (int(sum(pcm[idx : idx + channels]) / channels) for idx in range(0, len(pcm) - channels + 1, channels)),
+    )
+    return mono.tobytes(), sample_rate
+
+
+class OmarchyVoiceSTTProvider(STTProvider):
+    """Zero-config local/Tailnet STT backed by Omarchy's `omarchy models` voice server."""
+
+    name = "omarchy-voice"
+
+    def __init__(
+        self,
+        *,
+        endpoint: OmarchyModelEndpoint | None = None,
+        timeout_seconds: float = 45.0,
+        http_post_bytes: BytesPostFn = post_bytes,
+        discover_fn: Callable[..., OmarchyModelEndpoint | None] = discover_omarchy_voice_model,
+        ensure_running_fn: Callable[[OmarchyModelEndpoint], OmarchyModelEndpoint] = ensure_omarchy_model_running,
+        recover_fn: Callable[[OmarchyModelEndpoint], OmarchyModelEndpoint] = recover_omarchy_endpoint,
+    ) -> None:
+        self._endpoint = endpoint
+        self.timeout_seconds = timeout_seconds
+        self._http_post_bytes = http_post_bytes
+        self._discover_fn = discover_fn
+        self._ensure_running_fn = ensure_running_fn
+        self._recover_fn = recover_fn
+        self._lost_endpoint: OmarchyModelEndpoint | None = None
+        self._resolve_task: asyncio.Task[OmarchyModelEndpoint] | None = None
+
+    def _resolve_active_endpoint(
+        self,
+        endpoint: OmarchyModelEndpoint | None,
+        lost_endpoint: OmarchyModelEndpoint | None,
+    ) -> OmarchyModelEndpoint:
+        if lost_endpoint is not None:
+            return self._recover_fn(lost_endpoint)
+        ep = endpoint or self._discover_fn(include_stopped=True)
+        if ep is None:
+            raise RuntimeError(
+                "No Omarchy voice model is set up yet. "
+                "Run `omarchy voice setup` (or `omarchy models use best voice`) to enable local voice STT."
+            )
+        if not ep.running:
+            ep = self._ensure_running_fn(ep)
+        return ep
+
+    async def _run_resolve(
+        self,
+        endpoint: OmarchyModelEndpoint | None,
+        lost_endpoint: OmarchyModelEndpoint | None,
+    ) -> OmarchyModelEndpoint:
+        ep = await run_in_daemon_thread(self._resolve_active_endpoint, endpoint, lost_endpoint)
+        self._endpoint = ep
+        if self._lost_endpoint == lost_endpoint:
+            self._lost_endpoint = None
+        return ep
+
+    async def _active_endpoint(self) -> OmarchyModelEndpoint:
+        if self._lost_endpoint is None and self._endpoint is not None and self._endpoint.running:
+            return self._endpoint
+        if self._resolve_task is None or self._resolve_task.done():
+            self._resolve_task = asyncio.create_task(self._run_resolve(self._endpoint, self._lost_endpoint))
+            self._resolve_task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        # Wait without cancelling: a slow start continues and the next command joins it
+        done, _ = await asyncio.wait({self._resolve_task}, timeout=COMMAND_LOAD_WAIT_SECONDS)
+        if not done:
+            raise RuntimeError("Omarchy voice model is still loading. Try again when it is ready.")
+        return self._resolve_task.result()
+
+    async def transcribe(
+        self,
+        audio_bytes: bytes,
+        *,
+        mime_type: str = "audio/wav",
+        language: str | None = None,
+    ) -> str:
+        if not audio_bytes:
+            return ""
+        ep = await self._active_endpoint()
+        pcm_s16, sample_rate = _wav_to_pcm_s16_mono(audio_bytes)
+        if not pcm_s16:
+            return ""
+        try:
+            return await self._post_audio(ep, pcm_s16, sample_rate)
+        except ProviderConnectionError:
+            # The model stopped or moved to another port since it was resolved: find it again and retry once
+            if self._endpoint == ep:
+                self._lost_endpoint = ep
+        return await self._post_audio(await self._active_endpoint(), pcm_s16, sample_rate)
+
+    async def _post_audio(self, ep: OmarchyModelEndpoint, pcm_s16: bytes, sample_rate: int) -> str:
+        base = ep.endpoint.rstrip("/")
+        if base.endswith("/v1"):
+            url = f"{base}/audio/transcriptions?sample_rate={int(sample_rate)}"
+        else:
+            url = f"{base}/v1/audio/transcriptions?sample_rate={int(sample_rate)}"
+        headers: dict[str, str] = {}
+        if ep.api_key:
+            headers["Authorization"] = f"Bearer {ep.api_key}"
+        data = await self._http_post_bytes(
+            url,
+            pcm_s16,
+            content_type="application/octet-stream",
+            headers=headers,
+            timeout=self.timeout_seconds,
+        )
+        return clean_whisper_transcript(str(data.get("text", "")))
 
 
 class OpenAIWhisperSTTProvider(STTProvider):
