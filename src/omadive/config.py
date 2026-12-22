@@ -76,6 +76,7 @@ def default_audit_log_path() -> Path:
 
 
 DEFAULT_PROVIDER_MODELS: dict[str, str] = {
+    "auto": "auto",
     "gemini": "gemini-3.5-flash-lite",
     "openai": "gpt-4.1-mini",
     "anthropic": "claude-sonnet-4-5",
@@ -87,6 +88,7 @@ DEFAULT_PROVIDER_MODELS: dict[str, str] = {
 STT_PROVIDERS: tuple[str, ...] = (
     "auto",
     "native",
+    "omarchy-voice",
     "whisper-cli",
     "whisper-local",
     "sherpa-onnx",
@@ -99,11 +101,12 @@ STT_PROVIDERS: tuple[str, ...] = (
 class ProviderConfig(BaseModel):
     """AI provider selection and model settings."""
 
-    provider: Literal["gemini", "openai", "anthropic", "openrouter", "ollama", "omarchy"] = "gemini"
+    provider: Literal["auto", "gemini", "openai", "anthropic", "openrouter", "ollama", "omarchy"] = "auto"
     model: str = ""
     stt_provider: Literal[
         "auto",
         "native",
+        "omarchy-voice",
         "whisper-cli",
         "whisper-local",
         "sherpa-onnx",
@@ -148,7 +151,7 @@ class ProviderConfig(BaseModel):
     @model_validator(mode="after")
     def _apply_default_model(self) -> ProviderConfig:
         if not self.model or not self.model.strip():
-            self.model = DEFAULT_PROVIDER_MODELS.get(self.provider, "gemini-3.5-flash-lite")
+            self.model = DEFAULT_PROVIDER_MODELS.get(self.provider, "auto")
         return self
 
 
@@ -239,7 +242,9 @@ class OmadiveConfig(BaseModel):
     def resolve_api_key(self, *, provider_override: str | None = None) -> str | None:
         """Resolve the API key for the active provider from environment variables."""
         prov = (provider_override or self.provider.provider).lower()
-        use_custom_env = provider_override is None or provider_override.lower() == self.provider.provider.lower()
+        configured = self.provider.provider.lower()
+        # `api_key_env` without an explicit provider predates `auto`, when the default was Gemini
+        use_custom_env = provider_override is None or prov == configured or (configured == "auto" and prov == "gemini")
         if prov == "ollama":
             return os.environ.get(self.provider.api_key_env).strip() if (
                 use_custom_env and self.provider.api_key_env and os.environ.get(self.provider.api_key_env)

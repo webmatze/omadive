@@ -216,14 +216,18 @@ async def test_openai_whisper_stt_multipart_upload() -> None:
     assert "file" in captured["files"]
 
 
-def test_factory_auto_stt_and_omarchy_model_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_factory_auto_stt_and_omarchy_model_discovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Ignore any Omarchy models installed on the machine running the tests
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     # Auto STT for ollama selects local whisper-cli and honors config.language when whisper_language is unset
     ollama_cfg = OmadiveConfig(
         language="de",
         provider=ProviderConfig(provider="ollama", model="qwen2.5:7b", stt_provider="auto"),
     )
     llm = create_llm_provider(ollama_cfg)
-    stt = create_stt_provider(ollama_cfg, llm_provider=llm)
+    with monkeypatch.context() as m:
+        m.setattr(factory_mod, "_cli_omarchy_status", lambda: None)
+        stt = create_stt_provider(ollama_cfg, llm_provider=llm)
     assert llm.name == "ollama"
     assert isinstance(stt, WhisperCliSTTProvider)
     assert stt.default_language is None

@@ -166,8 +166,12 @@ async def test_faster_whisper_stt_transcribes_segments_and_cleans_noise() -> Non
 
 
 def test_stt_factory_supports_sherpa_faster_whisper_and_keeps_whisper_cli_default(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Ignore any Omarchy voice model installed on the machine running the tests
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setattr("omadive.providers.factory._cli_omarchy_status", lambda: None)
     # Default `auto` with non-native-audio provider keeps zero-dep `whisper-cli`
     cfg_default = OmadiveConfig(provider=ProviderConfig(provider="ollama", stt_provider="auto"))
     assert isinstance(create_stt_provider(cfg_default), WhisperCliSTTProvider)

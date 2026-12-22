@@ -21,7 +21,11 @@ Ui.BarWidget {
     property string daemonState: "stopped"
     property string daemonMode: "ptt"
     property string activeProvider: ""
+    property string resolvedProvider: ""
+    property string resolvedStt: ""
     property string providerLabel: ""
+    property bool everConnected: false
+    property bool cliMissing: false
     property bool speakReplies: false
     property string detailText: "Omadive (click to start)"
     property string lastReply: ""
@@ -72,8 +76,8 @@ Ui.BarWidget {
     readonly property color accentCol: (Commons.Color && Commons.Color.accent) ? Commons.Color.accent : "#89b4fa"
 
     readonly property var providerOptions: [
-        { id: "gemini", label: "Gemini" },
         { id: "omarchy", label: "Omarchy" },
+        { id: "gemini", label: "Gemini" },
         { id: "ollama", label: "Ollama" },
         { id: "openai", label: "OpenAI" },
         { id: "anthropic", label: "Anthropic" },
@@ -150,6 +154,8 @@ Ui.BarWidget {
         if (!rawLine || rawLine.trim().length === 0) return;
         try {
             var data = JSON.parse(rawLine);
+            root.everConnected = true;
+            root.cliMissing = false;
             if (data.ok === false && data.error) {
                 root.popupError = String(data.error);
             } else if (data.ok === true) {
@@ -164,8 +170,14 @@ Ui.BarWidget {
             if (payload.speak_replies !== undefined) root.speakReplies = Boolean(payload.speak_replies);
             if (payload.provider !== undefined) {
                 root.activeProvider = String(payload.provider);
-                var modelPart = payload.model ? ("/" + String(payload.model)) : "";
-                root.providerLabel = root.activeProvider + modelPart;
+                root.resolvedProvider = payload.resolved_provider ? String(payload.resolved_provider) : root.activeProvider;
+                root.resolvedStt = payload.resolved_stt ? String(payload.resolved_stt) : (payload.stt_provider ? String(payload.stt_provider) : "");
+                var shownProv = (root.activeProvider === "auto" && root.resolvedProvider && root.resolvedProvider !== "auto")
+                    ? ("auto → " + root.resolvedProvider)
+                    : root.activeProvider;
+                var modelStr = payload.model ? String(payload.model) : "";
+                var modelPart = (modelStr && modelStr !== "auto") ? ("/" + modelStr) : "";
+                root.providerLabel = shownProv + modelPart;
             }
             if (payload.detail !== undefined) root.detailText = String(payload.detail);
             if (payload.last_reply !== undefined) root.lastReply = String(payload.last_reply);
@@ -241,7 +253,11 @@ Ui.BarWidget {
                 root.applyStatusJson(line);
             }
         }
-        onExited: function() {
+        onExited: function(exitCode) {
+            if (!root.everConnected && exitCode !== 0) {
+                root.cliMissing = true;
+                root.detailText = "Omadive CLI not found (run setup)";
+            }
             restartTimer.restart();
         }
     }
@@ -505,25 +521,64 @@ Ui.BarWidget {
                     }
                 }
 
+                // First-Run Setup Banner (shown if marketplace plugin was installed before the omadive CLI)
+                Rectangle {
+                    visible: root.cliMissing
+                    Layout.fillWidth: true
+                    implicitHeight: setupHintText.implicitHeight + 12
+                    radius: 6
+                    color: Qt.rgba(root.accentCol.r, root.accentCol.g, root.accentCol.b, 0.14)
+                    border.color: root.accentCol
+                    border.width: 1
+
+                    Text {
+                        id: setupHintText
+                        anchors.fill: parent
+                        anchors.margins: 6
+                        text: "Omadive CLI not found on PATH.\nInstall from github.com/webmatze/omadive, then run:\nomadive setup --setup-omarchy --install-bindings --install-service"
+                        color: root.textPrimary
+                        font.pixelSize: 11
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
                 // Inline Error Banner (shows failed provider hot-swap or daemon error)
                 Rectangle {
                     readonly property string activeErr: root.popupError.length > 0 ? root.popupError : root.lastError
+                    readonly property bool needsSetupTip: activeErr.indexOf("No AI provider") !== -1
+                        || activeErr.indexOf("API key") !== -1
+                        || activeErr.indexOf("No voice model") !== -1
+                        || activeErr.indexOf("No model found") !== -1
                     visible: activeErr.length > 0
                     Layout.fillWidth: true
-                    implicitHeight: errText.implicitHeight + 12
+                    implicitHeight: errCol.implicitHeight + 12
                     radius: 6
                     color: Qt.rgba(0.95, 0.55, 0.66, 0.16)
                     border.color: "#f38ba8"
                     border.width: 1
 
-                    Text {
-                        id: errText
+                    ColumnLayout {
+                        id: errCol
                         anchors.fill: parent
                         anchors.margins: 6
-                        text: parent.activeErr
-                        color: "#f38ba8"
-                        font.pixelSize: 11
-                        wrapMode: Text.WordWrap
+                        spacing: 4
+
+                        Text {
+                            text: parent.parent.activeErr
+                            color: "#f38ba8"
+                            font.pixelSize: 11
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+
+                        Text {
+                            visible: parent.parent.needsSetupTip
+                            text: "Tip: run `omadive setup --setup-omarchy` for zero-config local Omarchy models."
+                            color: root.textMuted
+                            font.pixelSize: 10
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
                     }
                 }
 
@@ -715,6 +770,30 @@ Ui.BarWidget {
                         color: root.textMuted
                         font.pixelSize: 11
                         font.bold: true
+                    }
+
+                    Rectangle {
+                        readonly property bool isAutoSelected: root.activeProvider === "auto" || root.activeProvider === ""
+                        Layout.fillWidth: true
+                        implicitHeight: 26
+                        radius: 6
+                        color: isAutoSelected ? root.accentCol : root.surfaceAlt
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: (root.activeProvider === "auto" && root.resolvedProvider && root.resolvedProvider !== "auto")
+                                ? ("Auto (" + root.resolvedProvider + ")")
+                                : "Auto (Omarchy / Env)"
+                            color: parent.isAutoSelected ? "#11111b" : root.textPrimary
+                            font.pixelSize: 11
+                            font.bold: parent.isAutoSelected
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.runCliAction(["provider", "auto"])
+                        }
                     }
 
                     GridLayout {

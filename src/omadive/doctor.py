@@ -13,7 +13,12 @@ from typing import Any, Literal
 
 from omadive.config import OmadiveConfig
 from omadive.motor import resolve_motor_endpoint
-from omadive.providers.factory import discover_omarchy_model_endpoint
+from omadive.providers.factory import (
+    discover_auto_voice_model,
+    discover_omarchy_model_endpoint,
+    resolve_auto,
+)
+from omadive.providers.omarchy_models import discover_omarchy_text_model, discover_omarchy_voice_model
 from omadive.providers.stt import discover_sherpa_model, discover_whisper_model
 from omadive.wayland_pointer import probe_screencopy_support, probe_virtual_pointer_support
 
@@ -118,9 +123,44 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
             )
         )
 
-    # 3. Local offline STT (whisper-cli default, or optional sherpa-onnx / faster-whisper)
+    # Resolve effective LLM provider once so STT and provider checks stay aligned
+    configured_prov = config.provider.provider.lower()
+    auto_resolved_prov: str | None = None
+    auto_resolved_detail: str = ""
+    auto_resolve_error: str = ""
+    auto_ignored_model: str | None = None
+    if configured_prov == "auto":
+        try:
+            auto_res = resolve_auto(config)
+            auto_resolved_prov, auto_resolved_detail = auto_res.provider, auto_res.detail
+            auto_ignored_model = auto_res.ignored_model
+        except Exception as exc:
+            auto_resolve_error = str(exc)
+    effective_prov = auto_resolved_prov or configured_prov
+
+    # 3. Local offline STT (Omarchy voice server, whisper-cli, or optional sherpa-onnx / faster-whisper)
     stt_pref = config.provider.stt_provider.lower()
-    if stt_pref in {"sherpa-onnx", "sensevoice"}:
+    if stt_pref == "omarchy-voice":
+        voice_ep = discover_omarchy_voice_model(include_stopped=True)
+        if voice_ep:
+            where = f"tailnet:{voice_ep.host}" if voice_ep.remote else ("active" if voice_ep.running else "auto-start")
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="ok",
+                    detail=f"omarchy-voice ready ({voice_ep.recipe}, {where} @ {voice_ep.endpoint})",
+                )
+            )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="fail",
+                    detail="stt_provider='omarchy-voice' configured, but no Omarchy voice model is set up",
+                    hint="Run `omarchy voice setup` (or `omadive setup --setup-omarchy`).",
+                )
+            )
+    elif stt_pref in {"sherpa-onnx", "sensevoice"}:
         has_sherpa = importlib.util.find_spec("sherpa_onnx") is not None
         sherpa_model = discover_sherpa_model(config.provider.sherpa_model_dir)
         if has_sherpa and sherpa_model:
@@ -171,10 +211,32 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
     else:
         whisper_path = shutil.which(config.provider.whisper_bin)
         whisper_model = discover_whisper_model(config.provider.whisper_model)
-        needs_local_stt = stt_pref in {"whisper-cli", "whisper-local"} or (
-            stt_pref == "auto" and config.provider.provider != "gemini"
+        voice_ep = (
+            discover_auto_voice_model(whisper_ready=bool(whisper_path and whisper_model))
+            if stt_pref == "auto"
+            else None
         )
-        if whisper_path and whisper_model:
+        needs_local_stt = stt_pref in {"whisper-cli", "whisper-local"} or (
+            stt_pref == "auto" and effective_prov not in {"gemini", "auto"}
+        )
+        if stt_pref == "auto" and effective_prov == "gemini":
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="ok",
+                    detail="Gemini native multimodal audio (no separate STT required)",
+                )
+            )
+        elif voice_ep is not None:
+            where = f"tailnet:{voice_ep.host}" if voice_ep.remote else ("active" if voice_ep.running else "auto-start")
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="ok",
+                    detail=f"omarchy-voice ready ({voice_ep.recipe}, {where} @ {voice_ep.endpoint})",
+                )
+            )
+        elif whisper_path and whisper_model:
             checks.append(
                 DiagnosticCheck(
                     name="local_stt",
@@ -182,15 +244,23 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
                     detail=f"{config.provider.whisper_bin} ready with model {whisper_model}",
                 )
             )
+        elif stt_pref == "auto" and effective_prov == "openai" and config.resolve_api_key(provider_override="openai"):
+            checks.append(
+                DiagnosticCheck(
+                    name="local_stt",
+                    status="ok",
+                    detail="openai-whisper ready (using OPENAI_API_KEY)",
+                )
+            )
         elif whisper_path:
             checks.append(
                 DiagnosticCheck(
                     name="local_stt",
                     status="fail" if needs_local_stt else "warn",
-                    detail=f"{config.provider.whisper_bin} installed ({whisper_path}), but no ggml-*.bin model found",
+                    detail=f"{config.provider.whisper_bin} installed ({whisper_path}), but no local voice/whisper model found",
                     hint=(
-                        "Download a whisper.cpp model to ~/.local/share/omadive/models/ggml-base.bin "
-                        "or set OMADIVE_WHISPER_MODEL."
+                        "Run `omarchy voice setup` (recommended on Omarchy) or "
+                        "`omadive setup --download-whisper base`."
                     ),
                 )
             )
@@ -199,8 +269,8 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
                 DiagnosticCheck(
                     name="local_stt",
                     status="fail" if needs_local_stt else "warn",
-                    detail=f"'{config.provider.whisper_bin}' not found on PATH",
-                    hint="Install whisper.cpp (preinstalled on Omarchy) or use Gemini native audio.",
+                    detail="No Omarchy voice model or local whisper-cli found",
+                    hint="Run `omarchy voice setup` (or `omadive setup --setup-omarchy`) or use Gemini native audio.",
                 )
             )
 
@@ -392,9 +462,36 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
         )
 
     # 6. Active AI provider readiness
-    prov = config.provider.provider.lower()
+    prov = configured_prov
     mismatch = _detect_model_mismatch(prov, config.provider.model)
-    if prov in {"gemini", "openai", "anthropic", "openrouter"}:
+    if prov == "auto":
+        if auto_resolved_prov:
+            checks.append(
+                DiagnosticCheck(
+                    name="ai_provider",
+                    status="warn" if auto_ignored_model else "ok",
+                    detail=f"auto -> {auto_resolved_detail}",
+                    hint=(
+                        f"Set provider explicitly for model '{auto_ignored_model}', or unset the model / OMADIVE_MODEL."
+                        if auto_ignored_model
+                        else ""
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                DiagnosticCheck(
+                    name="ai_provider",
+                    status="fail",
+                    detail="No AI provider detected automatically",
+                    hint=(
+                        auto_resolve_error
+                        or "Run `omadive setup --setup-omarchy` (local via omarchy models) "
+                        "or set GEMINI_API_KEY / OPENAI_API_KEY in ~/.config/omadive/.env."
+                    ),
+                )
+            )
+    elif prov in {"gemini", "openai", "anthropic", "openrouter"}:
         key = config.resolve_api_key()
         if not key:
             env_hint = {
@@ -450,8 +547,25 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
                 )
             )
     elif prov == "omarchy":
-        discovered = discover_omarchy_model_endpoint(config.provider.model)
-        if discovered:
+        om_ep = discover_omarchy_text_model(config.provider.model, include_stopped=True)
+        discovered = (om_ep.endpoint, om_ep.model_id) if om_ep else discover_omarchy_model_endpoint(config.provider.model)
+        if om_ep:
+            where = f"tailnet:{om_ep.host}" if om_ep.remote else ("active" if om_ep.running else "auto-start")
+            model_name = config.provider.model.strip()
+            ignored = model_name.lower() not in {"", "auto"} and model_name not in {om_ep.recipe, om_ep.model_id}
+            checks.append(
+                DiagnosticCheck(
+                    name="ai_provider",
+                    status="warn" if ignored else "ok",
+                    detail=f"omarchy models ({where}): {om_ep.model_id} @ {om_ep.endpoint}",
+                    hint=(
+                        f"Model '{config.provider.model}' is not set up in `omarchy models`; using this one instead."
+                        if ignored
+                        else ""
+                    ),
+                )
+            )
+        elif discovered:
             checks.append(
                 DiagnosticCheck(
                     name="ai_provider",
@@ -464,8 +578,8 @@ def run_doctor(config: OmadiveConfig) -> list[DiagnosticCheck]:
                 DiagnosticCheck(
                     name="ai_provider",
                     status="warn",
-                    detail="No running model detected via `omarchy models status --json`",
-                    hint="Start a local model with: omarchy models use best text",
+                    detail="No text model detected via `omarchy models`",
+                    hint="Set up a local model with: omarchy models use best text (or omadive setup --setup-omarchy)",
                 )
             )
 

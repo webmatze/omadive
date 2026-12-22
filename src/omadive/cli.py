@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,7 +21,8 @@ from omadive.audit import AuditLogger, read_audit_history
 from omadive.config import STT_PROVIDERS, OmadiveConfig, load_config
 from omadive.daemon import OmadiveDaemon, send_daemon_command, watch_daemon_status
 from omadive.doctor import doctor_to_json, format_doctor_report, run_doctor
-from omadive.providers.factory import create_llm_provider, create_stt_provider
+from omadive.providers.factory import create_llm_provider, create_stt_provider, resolve_auto_provider
+from omadive.providers.omarchy_models import discover_omarchy_text_model, discover_omarchy_voice_model
 from omadive.tools import create_default_registry
 from omadive.tools.pointer import set_preview_only_mode
 
@@ -92,14 +94,16 @@ async def _cmd_socket_action(
     payload: dict[str, Any] = {"cmd": cmd, **(extra or {})}
     try:
         res = await send_daemon_command(config.socket_path, payload)
+    except TimeoutError:
+        # Must precede OSError (its base class): a busy daemon is running, so never spawn a second one
+        print(json.dumps({"ok": False, "error": f"Omadive daemon did not answer '{cmd}' in time."}))
+        return 1
     except (FileNotFoundError, ConnectionRefusedError, OSError):
         if autostart and cmd in {"toggle", "start", "ptt_start"}:
             _spawn_background_daemon(config)
-            if cmd == "ptt_start":
-                await send_daemon_command(config.socket_path, {"cmd": "start"})
-                res = await send_daemon_command(config.socket_path, payload)
-            else:
-                res = await send_daemon_command(config.socket_path, {"cmd": "start"})
+            # Only arm after a cold start: the key may already be released, and that `ptt-stop` found no socket,
+            # so recording now could leave the microphone open. The next key press records normally.
+            res = await send_daemon_command(config.socket_path, {"cmd": "start"})
         elif cmd in {"ptt_start", "ptt_stop", "abort"}:
             # Silently ignore PTT / abort hotkey events when daemon is not running
             return 0
@@ -137,7 +141,11 @@ async def _cmd_status(config: OmadiveConfig, *, watch: bool, as_json: bool) -> i
         print(f"State:    {snap.get('state')}")
         print(f"Active:   {snap.get('active')}")
         if snap.get("provider"):
-            print(f"Provider: {snap.get('provider')}/{snap.get('model')} (stt: {snap.get('stt_provider', 'auto')})")
+            prov = str(snap.get("provider"))
+            resolved_prov = str(snap.get("resolved_provider") or prov)
+            prov_str = f"{prov} -> {resolved_prov}" if resolved_prov != prov else prov
+            stt_str = str(snap.get("resolved_stt") or snap.get("stt_provider") or "auto")
+            print(f"Provider: {prov_str}/{snap.get('model')} (stt: {stt_str})")
         print(f"Detail:   {snap.get('detail')}")
         if pending := snap.get("pending_confirmation"):
             print(f"Confirm:  {pending.get('tool')} ({pending.get('id')}) -> run 'omadive confirm' or 'omadive reject'")
@@ -386,6 +394,97 @@ def _render_systemd_service(omadive_bin: str) -> str:
     )
 
 
+_BINDINGS_START = "-- >>> omadive bindings >>>"
+_BINDINGS_END = "-- <<< omadive bindings <<<"
+
+
+def _render_hyprland_bindings_block(bind_bin: str) -> str:
+    """Render an Omarchy-idiomatic Hyprland Lua bindings block (avoids Omarchy's ALT+SPACE and SUPER+ESCAPE)."""
+    escaped = bind_bin.replace("\\", "\\\\").replace('"', '\\"')
+    return (
+        f"{_BINDINGS_START}\n"
+        f'o.bind_hold("F9", "Omadive Push-to-Talk", "{escaped} ptt-start --autostart", '
+        f'"Omadive release", "{escaped} ptt-stop")\n'
+        f'o.bind("SUPER + F9", "Omadive abort", "{escaped} abort")\n'
+        f"{_BINDINGS_END}\n"
+    )
+
+
+_BOUND_KEYS_RE = re.compile(r"""["']\s*((?:SUPER\s*\+\s*)?F9)\s*["']""", re.IGNORECASE)
+
+
+def _find_binding_conflicts(config_root: Path) -> list[str]:
+    """List `file:line: text` for existing F9 / SUPER+F9 binds in `hypr/*.lua` outside Omadive's own block."""
+    conflicts: list[str] = []
+    for path in sorted((config_root / "hypr").glob("*.lua")):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        in_block = False
+        for number, raw in enumerate(lines, start=1):
+            line = raw.strip()
+            if line == _BINDINGS_START:
+                in_block = True
+            elif line == _BINDINGS_END:
+                in_block = False
+            elif not in_block and not line.startswith("--") and _BOUND_KEYS_RE.search(line):
+                conflicts.append(f"{path}:{number}: {line}")
+    return conflicts
+
+
+def _install_hyprland_bindings(
+    bind_bin: str,
+    *,
+    config_root: Path | None = None,
+    reload_hyprland: bool = True,
+) -> tuple[Path, bool]:
+    """Idempotently install or update Omadive's F9 Push-to-Talk block in `~/.config/hypr/bindings.lua`."""
+    if config_root is None:
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME")
+        config_root = Path(xdg_cfg) if xdg_cfg else Path.home() / ".config"
+    bindings_file = config_root / "hypr" / "bindings.lua"
+    bindings_file.parent.mkdir(parents=True, exist_ok=True)
+
+    block = _render_hyprland_bindings_block(bind_bin)
+    existing = bindings_file.read_text(encoding="utf-8") if bindings_file.is_file() else ""
+    if _BINDINGS_START in existing and _BINDINGS_END in existing:
+        before, rest = existing.split(_BINDINGS_START, 1)
+        _, after = rest.split(_BINDINGS_END, 1)
+        after = after.lstrip("\n")
+        updated = before.rstrip("\n")
+        updated = f"{updated}\n\n{block}" if updated else block
+        if after:
+            updated = f"{updated}\n{after}"
+        changed = updated != existing
+    else:
+        sep = "\n\n" if existing.strip() else ""
+        updated = f"{existing.rstrip()}{sep}{block}" if existing.strip() else block
+        changed = True
+
+    if changed:
+        bindings_file.write_text(updated, encoding="utf-8")
+
+    if reload_hyprland and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        if hyprctl := shutil.which("hyprctl"):
+            subprocess.run([hyprctl, "reload"], capture_output=True, text=True, check=False)
+
+    return bindings_file, changed
+
+
+def _ask_yes_no(prompt: str, *, default: bool = True) -> bool:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    suffix = "[Y/n]" if default else "[y/N]"
+    try:
+        raw = input(f"{prompt} {suffix} ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    if not raw:
+        return default
+    return raw in {"y", "yes"}
+
+
 def _cmd_setup(
     config: OmadiveConfig,
     *,
@@ -393,11 +492,15 @@ def _cmd_setup(
     copy_plugin: bool = False,
     install_service: bool = False,
     download_whisper: str | None = None,
+    setup_omarchy: bool = False,
+    install_bindings: bool = False,
+    no_interactive: bool = False,
 ) -> int:
-    """Guided setup helper for Omarchy: plugin install, optional systemd/whisper setup, Hyprland binds, and doctor."""
+    """Guided setup helper for Omarchy: Omarchy models/voice bootstrap, plugin, bindings, systemd, and doctor."""
     print("=== Omadive Setup for Omarchy ===\n")
 
     omadive_bin = shutil.which("omadive") or "%h/.local/bin/omadive"
+    interactive = (not no_interactive) and sys.stdin.isatty() and sys.stdout.isatty()
 
     # 1. Ensure ~/.config/omadive exists
     xdg_cfg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
@@ -407,7 +510,12 @@ def _cmd_setup(
     if not env_file.exists():
         env_file.write_text(
             "# Omadive environment configuration\n"
-            "# OMADIVE_PROVIDER=gemini\n"
+            "# By default Omadive uses OMADIVE_PROVIDER=auto:\n"
+            "#   1. Running local / Tailnet `omarchy models` (zero API keys)\n"
+            "#   2. Any cloud API key set below (GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY / OPENROUTER_API_KEY)\n"
+            "#   3. Local Ollama\n"
+            "#   4. Installed but stopped `omarchy models` (started on demand)\n"
+            "# OMADIVE_PROVIDER=auto\n"
             "# GEMINI_API_KEY=\n"
             "# OMADIVE_STT_PROVIDER=auto\n"
             "# OMADIVE_MODE=ptt\n",
@@ -416,7 +524,56 @@ def _cmd_setup(
         os.chmod(env_file, 0o600)
         print(f"Created starter env file: {env_file} (0600)")
 
-    # 2. Install & enable Omarchy bar widget plugin (preserve existing valid install, e.g. from `omarchy plugin add`)
+    # 2. Detect existing AI & Voice backends and optionally bootstrap native Omarchy models
+    omarchy_bin = shutil.which("omarchy")
+    text_ep = discover_omarchy_text_model(include_stopped=True)
+    voice_ep = discover_omarchy_voice_model(include_stopped=True)
+    auto_ready = False
+    try:
+        resolved_p, resolved_detail = resolve_auto_provider(config)
+        auto_ready = True
+        print(f"Detected AI backend: {resolved_p} ({resolved_detail})")
+    except Exception:
+        print("Detected AI backend: none yet")
+    if voice_ep is not None:
+        v_where = f"tailnet:{voice_ep.host}" if voice_ep.remote else ("active" if voice_ep.running else "installed")
+        print(f"Detected Omarchy voice STT/TTS: {voice_ep.recipe} ({v_where})")
+
+    want_omarchy_setup = setup_omarchy
+    if (
+        not want_omarchy_setup
+        and interactive
+        and omarchy_bin
+        and (not auto_ready or voice_ep is None)
+        and not download_whisper
+    ):
+        missing_parts: list[str] = []
+        if not auto_ready and text_ep is None:
+            missing_parts.append("text model")
+        if voice_ep is None:
+            missing_parts.append("voice model")
+        if missing_parts:
+            want_omarchy_setup = _ask_yes_no(
+                f"Set up local Omarchy {' + '.join(missing_parts)} now via `omarchy models` (zero API keys)?",
+                default=True,
+            )
+
+    if want_omarchy_setup:
+        if not omarchy_bin:
+            print("Warning: `omarchy` CLI not found on PATH; skipping `omarchy models` setup.", file=sys.stderr)
+        else:
+            if text_ep is None and not auto_ready:
+                print("\nSetting up best local Omarchy text model (`omarchy models use best text`) ...")
+                subprocess.run([omarchy_bin, "models", "use", "best", "text"], check=False)
+            elif text_ep is not None:
+                print(f"Omarchy text model already present: {text_ep.recipe}")
+            if voice_ep is None:
+                print("\nSetting up best local Omarchy voice model (`omarchy models use best voice`) ...")
+                subprocess.run([omarchy_bin, "models", "use", "best", "voice"], check=False)
+            else:
+                print(f"Omarchy voice model already present: {voice_ep.recipe}")
+
+    # 3. Install & enable Omarchy bar widget plugin (preserve existing valid install, e.g. from `omarchy plugin add`)
     if not skip_plugin:
         existing_plugin = xdg_cfg / "omarchy" / "plugins" / "webmatze.omadive"
         if existing_plugin.exists():
@@ -427,7 +584,7 @@ def _cmd_setup(
             except Exception as exc:
                 print(f"Warning: could not install Omarchy plugin automatically: {exc}", file=sys.stderr)
 
-    # 3. Optional systemd user service (generated with resolved binary path so wheel/AUR/uv installs all work)
+    # 4. Optional systemd user service (generated with resolved binary path so wheel/AUR/uv installs all work)
     if install_service:
         systemd_dir = xdg_cfg / "systemd" / "user"
         systemd_dir.mkdir(parents=True, exist_ok=True)
@@ -438,7 +595,7 @@ def _cmd_setup(
             subprocess.run([systemctl, "--user", "daemon-reload"], check=False)
             subprocess.run([systemctl, "--user", "enable", "--now", "omadive.service"], check=False)
 
-    # 4. Optional local whisper.cpp model download (atomic .part write to prevent corrupt models on interruption)
+    # 5. Optional local whisper.cpp model download (atomic .part write to prevent corrupt models on interruption)
     if download_whisper:
         filename, url = _WHISPER_MODEL_URLS[download_whisper]
         xdg_data = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
@@ -463,17 +620,44 @@ def _cmd_setup(
         else:
             print(f"curl not found; download manually from {url} to {dest}", file=sys.stderr)
 
-    # 5. Print ready-to-paste Hyprland Lua Push-to-Talk bindings
+    # 6. Hyprland Push-to-Talk bindings in ~/.config/hypr/bindings.lua (using F9; avoids Omarchy ALT+SPACE dictation)
     bind_bin = shutil.which("omadive") or "omadive"
-    print("\n--- Add Push-to-Talk binds to ~/.config/hypr/hyprland.lua ---")
-    print(f'hl.bind("F9", hl.dsp.exec_cmd("{bind_bin} ptt-start"))')
-    print(f'hl.bind("F9", hl.dsp.exec_cmd("{bind_bin} ptt-stop"), {{ release = true }})')
-    print(f'hl.bind("ALT + SPACE", hl.dsp.exec_cmd("{bind_bin} ptt-start"))')
-    print(f'hl.bind("ALT + SPACE", hl.dsp.exec_cmd("{bind_bin} ptt-stop"), {{ release = true }})')
-    print(f'hl.bind("SUPER + Escape", hl.dsp.exec_cmd("{bind_bin} abort"))')
-    print("-------------------------------------------------------------\n")
+    bindings_file = xdg_cfg / "hypr" / "bindings.lua"
+    has_bindings = bindings_file.is_file() and _BINDINGS_START in bindings_file.read_text(encoding="utf-8")
+    conflicts = _find_binding_conflicts(xdg_cfg)
+    # An existing Omadive block may still be refreshed; a new one would double-bind the key
+    blocked = bool(conflicts) and not has_bindings
+    want_bindings = install_bindings and not blocked
+    if not install_bindings and interactive and not has_bindings and not blocked:
+        want_bindings = _ask_yes_no(
+            f"Install F9 Push-to-Talk & SUPER+F9 abort bindings into {bindings_file}?",
+            default=True,
+        )
 
-    # 6. Print readiness doctor report (do not fail `setup` if user has not added an API key yet)
+    if conflicts:
+        print("\nWarning: F9 / SUPER+F9 is already bound outside Omadive's block:", file=sys.stderr)
+        for conflict in conflicts:
+            print(f"  {conflict}", file=sys.stderr)
+        print(
+            "Both binds would fire on one key press. Remove those lines"
+            + (", then rerun `omadive setup --install-bindings`." if blocked else " and run `hyprctl reload`."),
+            file=sys.stderr,
+        )
+
+    if want_bindings:
+        target_bindings, changed = _install_hyprland_bindings(bind_bin, config_root=xdg_cfg)
+        state_msg = "Updated" if changed else "Already up to date"
+        print(f"{state_msg} Hyprland bindings in: {target_bindings}")
+    elif has_bindings:
+        print(f"Hyprland bindings already present in: {bindings_file}")
+    elif blocked:
+        print("Skipped Hyprland bindings (key already in use, see warning).")
+    else:
+        print(f"\n--- Add Push-to-Talk binds to {bindings_file} (or run `omadive setup --install-bindings`) ---")
+        print(_render_hyprland_bindings_block(bind_bin).rstrip())
+        print("----------------------------------------------------------------------------------------------\n")
+
+    # 7. Print readiness doctor report (do not fail `setup` if user has not added a model/API key yet)
     _cmd_doctor(config, as_json=False)
     return 0
 
@@ -539,7 +723,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_prov = sub.add_parser("provider", help="Hot-swap the running daemon's AI provider/model without restarting")
     p_prov.add_argument(
         "name",
-        choices=["gemini", "openai", "anthropic", "openrouter", "ollama", "omarchy"],
+        choices=["auto", "omarchy", "gemini", "openai", "anthropic", "openrouter", "ollama"],
         help="Target LLM provider",
     )
     p_prov.add_argument("--model", default=None, help="Optional model name override")
@@ -634,10 +818,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--enable", action="store_true", help="Run 'omarchy plugin enable omadive'")
     p_install.add_argument("--copy", action="store_true", help="Copy files instead of symlinking")
 
-    p_setup = sub.add_parser("setup", help="One-command setup: Omarchy plugin, optional whisper model & systemd, Hyprland binds, and doctor")
+    p_setup = sub.add_parser(
+        "setup",
+        help="One-command setup: Omarchy models/voice, plugin, Hyprland bindings, systemd, and doctor",
+    )
     p_setup.add_argument("--skip-plugin", action="store_true", help="Skip installing/enabling the Omarchy bar plugin")
     p_setup.add_argument("--copy-plugin", action="store_true", help="Copy plugin files instead of symlinking")
     p_setup.add_argument("--install-service", action="store_true", help="Install and enable systemd user unit")
+    p_setup.add_argument(
+        "--setup-omarchy",
+        action="store_true",
+        help="Set up local Omarchy text & voice models via `omarchy models use best text|voice` (zero API keys)",
+    )
+    p_setup.add_argument(
+        "--install-bindings",
+        action="store_true",
+        help="Add F9 Push-to-Talk and SUPER+F9 abort bindings to ~/.config/hypr/bindings.lua and reload Hyprland",
+    )
+    p_setup.add_argument(
+        "--no-interactive",
+        action="store_true",
+        help="Run non-interactively without prompting for optional setup steps",
+    )
     p_setup.add_argument(
         "--download-whisper",
         choices=["base", "turbo"],
@@ -675,6 +877,9 @@ def main(argv: list[str] | None = None) -> int:
             copy_plugin=args.copy_plugin,
             install_service=args.install_service,
             download_whisper=args.download_whisper,
+            setup_omarchy=args.setup_omarchy,
+            install_bindings=args.install_bindings,
+            no_interactive=args.no_interactive,
         )
     if args.command == "daemon":
         return asyncio.run(_cmd_daemon(config))

@@ -540,6 +540,13 @@ class OpenAIRealtimeSession(RealtimeSession):
 def create_realtime_session(config: OmadiveConfig) -> RealtimeSession:
     """Create the configured real-time bidirectional voice session (Gemini Live or OpenAI Realtime)."""
     prov = config.provider.provider.lower()
+    base_url = config.provider.base_url
+    if prov == "auto":
+        base_url = None  # never send an auto-detected cloud key to a custom base_url
+        if config.resolve_api_key(provider_override="gemini"):
+            prov = "gemini"
+        elif config.resolve_api_key(provider_override="openai"):
+            prov = "openai"
     live_model = (config.provider.live_model or "").strip() or DEFAULT_LIVE_MODELS.get(prov, "")
 
     if prov == "gemini":
@@ -555,7 +562,7 @@ def create_realtime_session(config: OmadiveConfig) -> RealtimeSession:
         return OpenAIRealtimeSession(
             api_key=config.resolve_api_key(provider_override="openai"),
             model=live_model or DEFAULT_LIVE_MODELS["openai"],
-            base_url=config.provider.base_url or "https://api.openai.com/v1",
+            base_url=base_url or "https://api.openai.com/v1",
             voice=(config.provider.live_voice or "").strip() or "alloy",
             audio_output=config.provider.live_audio_output,
         )

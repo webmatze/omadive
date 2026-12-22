@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
-from omadive.agent import AgentEvent, ConfirmationRequest, DesktopAgent, SessionMemory
+from omadive.agent import AgentEvent, AgentRunResult, ConfirmationRequest, DesktopAgent, SessionMemory
 from omadive.audio.capture import (
     AudioEvent,
     PushToTalkClip,
@@ -25,13 +25,20 @@ from omadive.audio.playback import PipeWireAudioPlayer
 from omadive.config import DEFAULT_PROVIDER_MODELS, AudioConfig, OmadiveConfig
 from omadive.live import AudioPlayerFactory, LiveVoiceController, PcmStreamFactory
 from omadive.motor import abort_active_motor_runs
+from omadive.providers.base import LLMProvider, STTProvider
 from omadive.providers.factory import create_llm_provider, create_stt_provider
+from omadive.providers.omarchy_models import COMMAND_LOAD_WAIT_SECONDS, run_in_daemon_thread
 from omadive.providers.realtime import RealtimeSession, create_realtime_session
 from omadive.tools import ToolRegistry, create_default_registry
 from omadive.tools.pointer import OverlayTarget, set_overlay_callback
 
 AudioStreamFactory = Callable[[AudioConfig], AsyncIterator[AudioEvent]]
 PTTRecorderFactory = Callable[[AudioConfig], Any]
+
+# Show a loading state when creating the AI backend takes longer than this
+LOADING_NOTICE_SECONDS = 0.5
+# Answer `start` / `toggle` / `set_provider` after this long even if the model is still loading
+START_REPLY_SECONDS = 5.0
 
 
 class OmadiveDaemon:
@@ -77,6 +84,10 @@ class OmadiveDaemon:
         self.last_error: str = ""
         self.updated_at: float = time.time()
 
+        self._agent_task: asyncio.Task[None] | None = None
+        self._start_task: asyncio.Task[None] | None = None
+        self._switch_task: asyncio.Task[tuple[LLMProvider, STTProvider | None]] | None = None
+        self._switch_requests: set[asyncio.Task[dict[str, Any]]] = set()
         self._voice_task: asyncio.Task[None] | None = None
         self._live_task: asyncio.Task[None] | None = None
         self._live_controller: LiveVoiceController | None = None
@@ -105,14 +116,27 @@ class OmadiveDaemon:
         return "listening", "Listening..."
 
     def snapshot(self) -> dict[str, Any]:
+        resolved_provider = self._agent.llm.name if self._agent is not None else self.config.provider.provider
+        resolved_model = (
+            getattr(self._agent.llm, "model", None) or self.config.provider.model
+            if self._agent is not None
+            else self.config.provider.model
+        )
+        resolved_stt = (
+            (self._agent.stt.name if self._agent.stt is not None else "native")
+            if self._agent is not None
+            else self.config.provider.stt_provider
+        )
         return {
             "active": self.active,
             "state": self.state,
             "mode": self.config.audio.activation_mode,
             "detail": self.detail,
             "provider": self.config.provider.provider,
-            "model": self.config.provider.model,
+            "resolved_provider": resolved_provider,
+            "model": resolved_model,
             "stt_provider": self.config.provider.stt_provider,
+            "resolved_stt": resolved_stt,
             "safety_mode": self.config.safety.mode,
             "speak_replies": self.config.safety.speak_replies,
             "pending_confirmation": self._pending_confirmation,
@@ -260,7 +284,8 @@ class OmadiveDaemon:
         cmd = [omarchy_bin, "osd", "-i", glyph, "-m", clean[:120]]
 
         async def _fire() -> None:
-            with contextlib.suppress(Exception):
+            proc: asyncio.subprocess.Process | None = None
+            try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.DEVNULL,
@@ -268,6 +293,12 @@ class OmadiveDaemon:
                     stderr=asyncio.subprocess.DEVNULL,
                 )
                 await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except (asyncio.CancelledError, TimeoutError, Exception):
+                if proc is not None and proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.kill()
+                    with contextlib.suppress(Exception):
+                        await proc.wait()
 
         with contextlib.suppress(RuntimeError):
             asyncio.create_task(_fire())
@@ -438,23 +469,65 @@ class OmadiveDaemon:
             with contextlib.suppress(asyncio.QueueFull):
                 queue.put_nowait(payload)
 
-    def _ensure_agent(self) -> DesktopAgent:
+    def _build_agent(self, llm: LLMProvider, stt: STTProvider | None) -> DesktopAgent:
+        return DesktopAgent(
+            config=self.config,
+            registry=self.registry,
+            llm_provider=llm,
+            stt_provider=stt,
+            on_event=self._on_agent_event,
+            on_confirm=self._request_confirmation,
+            memory=self._memory,
+        )
+
+    @staticmethod
+    def _create_providers(config: OmadiveConfig) -> tuple[LLMProvider, STTProvider | None]:
+        """Blocking: may start a stopped local model and wait until it is loaded."""
+        llm = create_llm_provider(config)
+        return llm, create_stt_provider(config, llm_provider=llm)
+
+    async def _load_agent(self) -> None:
+        # Private config copy: the event loop may change settings while the thread reads them
+        config = self.config.model_copy(deep=True)
+        llm, stt = await run_in_daemon_thread(self._create_providers, config)
         if self._agent is None:
-            llm = create_llm_provider(self.config)
-            stt = create_stt_provider(self.config, llm_provider=llm)
-            self._agent = DesktopAgent(
-                config=self.config,
-                registry=self.registry,
-                llm_provider=llm,
-                stt_provider=stt,
-                on_event=self._on_agent_event,
-                on_confirm=self._request_confirmation,
-                memory=self._memory,
-            )
-        else:
-            self._agent.on_event = self._on_agent_event
-            self._agent.on_confirm = self._request_confirmation
+            self._agent = self._build_agent(llm, stt)
+
+    def _preload_agent(self) -> asyncio.Task[None] | None:
+        """Start (or join) loading the AI backend without waiting; None when it is already loaded."""
+        if self._agent is not None:
+            return None
+        if self._agent_task is None or self._agent_task.done():
+            self._agent_task = asyncio.create_task(self._load_agent(), name="omadive-agent-load")
+            # Retrieve the exception even if nobody is waiting any more
+            self._agent_task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        return self._agent_task
+
+    async def _ensure_agent(self) -> DesktopAgent:
+        """Return the agent, loading its AI backend off the event loop. Cancelling the caller keeps the load going."""
+        announced = False
+        while self._agent is None:
+            task = self._preload_agent()
+            assert task is not None
+            await asyncio.wait({task}, timeout=LOADING_NOTICE_SECONDS)
+            if self._agent is not None:  # loaded, or replaced by a provider switch meanwhile
+                break
+            if task.done():
+                if not task.cancelled():
+                    task.result()
+            elif not announced:
+                announced = True
+                self._set_state("thinking", detail="Loading AI model...")
+        self._agent.on_event = self._on_agent_event
+        self._agent.on_confirm = self._request_confirmation
         return self._agent
+
+    async def _agent_for_command(self) -> DesktopAgent:
+        """Like `_ensure_agent`, but gives up on a slow load instead of running a stale command later."""
+        try:
+            return await asyncio.wait_for(self._ensure_agent(), timeout=COMMAND_LOAD_WAIT_SECONDS)
+        except TimeoutError:
+            raise RuntimeError("AI model is still loading. Try again when it is ready.") from None
 
     async def _on_agent_event(self, event: AgentEvent) -> None:
         self._set_state(
@@ -573,70 +646,69 @@ class OmadiveDaemon:
     ) -> dict[str, Any]:
         """Hot-swap the active LLM / STT provider without restarting the daemon."""
         norm = provider.strip().lower()
-        valid = {"gemini", "openai", "anthropic", "openrouter", "ollama", "omarchy"}
+        valid = {"auto", "gemini", "openai", "anthropic", "openrouter", "ollama", "omarchy"}
         if norm not in valid:
             raise ValueError(f"Unsupported provider '{provider}'. Choose from {sorted(valid)}.")
 
-        prev_cfg = self.config.provider.model_copy(deep=True)
-        provider_changed = prev_cfg.provider != norm
-        returning_to_initial = norm == self._initial_provider_config.provider.lower()
-        self.config.provider.provider = norm  # type: ignore[assignment]
+        # Build and load the new settings on a copy, so the running provider stays usable until the switch succeeds
+        candidate = self.config.model_copy(deep=True)
+        new_cfg = candidate.provider
+        provider_changed = new_cfg.provider != norm
+        initial = self._initial_provider_config
+        returning_to_initial = norm == initial.provider.lower()
+        new_cfg.provider = norm  # type: ignore[assignment]
         if model:
-            self.config.provider.model = model.strip()
+            new_cfg.model = model.strip()
         elif provider_changed:
-            if returning_to_initial:
-                self.config.provider.model = self._initial_provider_config.model
-            else:
-                self.config.provider.model = DEFAULT_PROVIDER_MODELS.get(norm, self.config.provider.model)
+            new_cfg.model = initial.model if returning_to_initial else DEFAULT_PROVIDER_MODELS.get(norm, new_cfg.model)
         if stt_provider:
-            self.config.provider.stt_provider = stt_provider.strip().lower()  # type: ignore[assignment]
+            new_cfg.stt_provider = stt_provider.strip().lower()  # type: ignore[assignment]
         elif provider_changed:
-            self.config.provider.stt_provider = (
-                self._initial_provider_config.stt_provider if returning_to_initial else "auto"
-            )
+            new_cfg.stt_provider = initial.stt_provider if returning_to_initial else "auto"
         if base_url is not None:
-            self.config.provider.base_url = base_url.strip() or None
+            new_cfg.base_url = base_url.strip() or None
         elif provider_changed:
-            self.config.provider.base_url = (
-                self._initial_provider_config.base_url if returning_to_initial else None
-            )
+            new_cfg.base_url = initial.base_url if returning_to_initial else None
         if provider_changed:
-            self.config.provider.api_key_env = (
-                self._initial_provider_config.api_key_env if returning_to_initial else None
-            )
-            self.config.provider.extra_headers = (
-                dict(self._initial_provider_config.extra_headers) if returning_to_initial else {}
-            )
+            # Under `auto`, `api_key_env` means Gemini's key (see OmadiveConfig.resolve_api_key)
+            keep_key_env = returning_to_initial or (norm == "gemini" and initial.provider == "auto")
+            new_cfg.api_key_env = initial.api_key_env if keep_key_env else None
+            new_cfg.extra_headers = dict(initial.extra_headers) if returning_to_initial else {}
 
-        try:
-            llm = create_llm_provider(self.config)
-            stt = create_stt_provider(self.config, llm_provider=llm)
-        except Exception:
-            self.config.provider = prev_cfg
-            raise
-
-        # Reflect resolved auto-discovered model (e.g. from `omarchy models`) in live status
-        if getattr(llm, "model", None) and self.config.provider.model == "auto":
-            self.config.provider.model = str(getattr(llm, "model"))
-
-        if self.active and self.config.audio.activation_mode == "live":
-            # Verify the new provider supports live streaming before restarting the live session
-            try:
-                _ = self._realtime_session_factory(self.config)
-            except Exception:
-                self.config.provider = prev_cfg
-                raise
-
-        self._agent = DesktopAgent(
-            config=self.config,
-            registry=self.registry,
-            llm_provider=llm,
-            stt_provider=stt,
-            on_event=self._on_agent_event,
-            on_confirm=self._request_confirmation,
-            memory=self._memory,
+        # The newest switch wins: don't make it wait for an earlier one that is still loading a model
+        if self._switch_task is not None and not self._switch_task.done():
+            self._switch_task.cancel()
+        switch = asyncio.create_task(
+            run_in_daemon_thread(self._create_providers, candidate), name="omadive-provider-switch"
         )
-        detail = f"Provider switched to {norm}/{self.config.provider.model}"
+        self._switch_task = switch
+        try:
+            done, _ = await asyncio.wait({switch}, timeout=LOADING_NOTICE_SECONDS)
+            if not done:
+                self._set_state(self.state, detail=f"Loading {norm} model...")
+                await asyncio.wait({switch})
+            if switch.cancelled():
+                raise RuntimeError(f"Switch to '{norm}' was cancelled.")
+            llm, stt = switch.result()
+
+            if self.active and self.config.audio.activation_mode == "live":
+                # Verify the new provider supports live streaming before restarting the live session
+                _ = self._realtime_session_factory(candidate)
+        except Exception as exc:
+            if self._switch_task is switch:
+                self._set_state(self.state, detail=str(exc), last_error=str(exc))
+            raise
+        finally:
+            if self._switch_task is switch:
+                self._switch_task = None
+
+        self.config.provider = new_cfg
+        self._agent = self._build_agent(llm, stt)
+        if self._agent_task is not None and not self._agent_task.done():
+            self._agent_task.cancel()  # was loading the previous provider
+        self._agent_task = None
+        resolved_label = f"{llm.name}/{getattr(llm, 'model', self.config.provider.model)}"
+        detail = f"Provider switched to {resolved_label}"
         if self.active and self.config.audio.activation_mode == "live":
             await self.stop_listening()
             await self.start_listening()
@@ -646,6 +718,7 @@ class OmadiveDaemon:
 
     async def abort_current_action(self) -> dict[str, Any]:
         """Emergency kill-switch: immediately cancel any in-flight recording, confirmation, or tool loop."""
+        await self._cancel_start()
         if self._ptt_recorder is not None:
             with contextlib.suppress(Exception):
                 await self._ptt_recorder.cancel()
@@ -684,15 +757,32 @@ class OmadiveDaemon:
             if self._voice_task and not self._voice_task.done():
                 return self.snapshot()
 
+        if not self._is_starting():
+            self._start_task = asyncio.create_task(self._finish_start(), name="omadive-start")
+            # A slow model load continues in the background; status shows it, and stop/toggle/abort cancel it
+            await asyncio.wait({self._start_task}, timeout=START_REPLY_SECONDS)
+        return self.snapshot()
+
+    def _is_starting(self) -> bool:
+        return self._start_task is not None and not self._start_task.done()
+
+    async def _cancel_start(self) -> None:
+        task = self._start_task
+        self._start_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+
+    async def _finish_start(self) -> None:
         try:
-            agent = self._ensure_agent()
+            agent = await self._ensure_agent()
             live_session: RealtimeSession | None = None
             if self.config.audio.activation_mode == "live":
                 live_session = self._realtime_session_factory(self.config)
         except Exception as exc:
             self.active = False
             self._set_state("error", detail=str(exc), last_error=str(exc))
-            return self.snapshot()
+            return
 
         self.active = True
         self.last_error = ""
@@ -714,7 +804,6 @@ class OmadiveDaemon:
         else:
             self._set_state("listening", detail="Listening...")
             self._voice_task = asyncio.create_task(self._voice_loop(), name="omadive-voice-loop")
-        return self.snapshot()
 
     async def _live_loop(self) -> None:
         controller = self._live_controller
@@ -737,6 +826,7 @@ class OmadiveDaemon:
                 self._live_controller = None
 
     async def stop_listening(self) -> dict[str, Any]:
+        await self._cancel_start()
         self.active = False
         self._ptt_forced = False
         await self._stop_tts()
@@ -777,7 +867,7 @@ class OmadiveDaemon:
         return self.snapshot()
 
     async def toggle(self) -> dict[str, Any]:
-        if self.active:
+        if self.active or self._is_starting():
             return await self.stop_listening()
         return await self.start_listening()
 
@@ -785,7 +875,7 @@ class OmadiveDaemon:
         norm = mode.strip().lower()
         if norm not in {"ptt", "vad", "live"}:
             raise ValueError(f"Unsupported activation mode '{mode}'. Use 'ptt', 'vad', or 'live'.")
-        was_active = self.active
+        was_active = self.active or self._is_starting()
         if was_active:
             await self.stop_listening()
         self.config.audio.activation_mode = norm  # type: ignore[assignment]
@@ -813,20 +903,35 @@ class OmadiveDaemon:
                 "status": self.snapshot(),
             }
 
-        if self._ptt_recorder is not None and self._ptt_recorder.is_recording:
+        if self._ptt_recorder is not None:
             return {"ok": True, "recording": True, "status": self.snapshot()}
 
         try:
-            self._ensure_agent()
+            self._preload_agent()  # usually loaded already; otherwise the clip waits for it after release
             recorder = self._ptt_recorder_factory(self.config.audio)
-            await recorder.start()
         except Exception as exc:
             self._set_state("error", detail=str(exc), last_error=str(exc))
             return {"ok": False, "error": str(exc), "status": self.snapshot()}
 
-        self._cancel_tts()
+        # Reserve the slot before awaiting so a concurrent press can't open a second capture
         self._ptt_recorder = recorder
         self._ptt_forced = force and not self.active
+        try:
+            await recorder.start()
+        except Exception as exc:
+            if self._ptt_recorder is recorder:
+                self._ptt_recorder = None
+                self._ptt_forced = False
+            self._set_state("error", detail=str(exc), last_error=str(exc))
+            return {"ok": False, "error": str(exc), "status": self.snapshot()}
+
+        if self._ptt_recorder is not recorder:
+            # Key released (or aborted) while the microphone was still opening: close it again
+            with contextlib.suppress(Exception):
+                await recorder.cancel()
+            return {"ok": True, "recording": False, "reason": "released", "status": self.snapshot()}
+
+        self._cancel_tts()
         self._set_state("recording", detail="Recording (Push-to-Talk)...")
         return {"ok": True, "recording": True, "status": self.snapshot()}
 
@@ -881,8 +986,8 @@ class OmadiveDaemon:
         }
 
     async def _process_ptt_clip(self, clip: PushToTalkClip, *, forced: bool) -> None:
-        agent = self._ensure_agent()
         try:
+            agent = await self._agent_for_command()
             result = await agent.run_audio(clip.wav_bytes)
         except asyncio.CancelledError:
             idle_state, _ = self._idle_active_state() if self.active else ("off", "Inactive")
@@ -936,20 +1041,22 @@ class OmadiveDaemon:
                 "status": self.snapshot(),
             }
 
-        try:
-            agent = self._ensure_agent()
-        except Exception as exc:
-            self._set_state("error", detail=str(exc), last_error=str(exc))
-            return {"ok": False, "error": str(exc), "status": self.snapshot()}
+        async def _run() -> AgentRunResult:
+            agent = await self._agent_for_command()
+            return await agent.run_text(text, dry_run=dry_run, preview_only=preview_only)
 
         prev_state, prev_detail = self._idle_active_state() if self.active else ("off", "Ready")
-        task = asyncio.create_task(agent.run_text(text, dry_run=dry_run, preview_only=preview_only))
+        # Loading is part of the run, so it blocks other commands and can be aborted
+        task = asyncio.create_task(_run())
         self._active_run_task = task
         try:
             result = await task
         except asyncio.CancelledError:
             self._set_state(prev_state, detail="Cancelled")
             return {"ok": False, "error": "Cancelled", "status": self.snapshot()}
+        except Exception as exc:
+            self._set_state("error", detail=str(exc), last_error=str(exc))
+            return {"ok": False, "error": str(exc), "status": self.snapshot()}
         finally:
             if self._active_run_task is task:
                 self._active_run_task = None
@@ -985,7 +1092,7 @@ class OmadiveDaemon:
         }
 
     async def _voice_loop(self) -> None:
-        self._ensure_agent()
+        await self._ensure_agent()
         try:
             async for event in self._audio_stream_factory(self.config.audio):
                 if not self.active:
@@ -1021,7 +1128,7 @@ class OmadiveDaemon:
                         or (self._active_run_task is not None and not self._active_run_task.done())
                     ):
                         continue
-                    agent = self._ensure_agent()
+                    agent = await self._ensure_agent()
                     task = asyncio.create_task(agent.run_audio(event.wav_bytes))
                     self._active_run_task = task
                     try:
@@ -1128,13 +1235,24 @@ class OmadiveDaemon:
                     await self._write_json(writer, {"ok": False, "error": str(exc), "status": self.snapshot()})
             elif cmd == "set_provider":
                 try:
-                    snap = await self.set_provider(
-                        str(req.get("provider", "")),
-                        model=req.get("model"),
-                        stt_provider=req.get("stt_provider"),
-                        base_url=req.get("base_url"),
+                    request = asyncio.create_task(
+                        self.set_provider(
+                            str(req.get("provider", "")),
+                            model=req.get("model"),
+                            stt_provider=req.get("stt_provider"),
+                            base_url=req.get("base_url"),
+                        ),
+                        name="omadive-set-provider",
                     )
-                    await self._write_json(writer, {"ok": True, "status": snap})
+                    self._switch_requests.add(request)
+                    request.add_done_callback(self._switch_requests.discard)
+                    request.add_done_callback(lambda t: t.cancelled() or t.exception())
+                    # A slow model load continues in the background; its outcome is reported via status
+                    done, _ = await asyncio.wait({request}, timeout=START_REPLY_SECONDS)
+                    if done:
+                        await self._write_json(writer, {"ok": True, "status": request.result()})
+                    else:
+                        await self._write_json(writer, {"ok": True, "loading": True, "status": self.snapshot()})
                 except Exception as exc:
                     await self._write_json(writer, {"ok": False, "error": str(exc), "status": self.snapshot()})
             elif cmd == "clear_memory":
@@ -1221,6 +1339,9 @@ class OmadiveDaemon:
                 await self._osd_clear_task
         self._osd_toast = None
         await self.stop_listening()
+        for load in (self._agent_task, self._switch_task):
+            if load is not None:
+                load.cancel()
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()

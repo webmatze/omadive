@@ -232,4 +232,4 @@ Even if you never touch a microphone, connecting **Claude Code, Gemini CLI, Anti
 - **Push-to-Talk stays private:** Hold `F9` (or `ALT + SPACE`), speak naturally, and release. Taps shorter than `350 ms` and silent holds are dropped locally.
 - **Dry-run before executing:** `omadive --dry-run run "<command>"` shows the exact planned tool calls without touching your desktop.
 - **Visual preview before clicking:** `omadive --show run --daemon "<command>"` highlights pointer/motor targets on the overlay without clicking.
-- **Bar Quick-Settings & kill-switch:** **Right-click** the top-bar icon to switch modes, providers, TTS, inspect history, or Approve/Reject; **middle-click** (or press `SUPER + Escape` / run `omadive abort`) to halt any running action immediately.
+- **Bar Quick-Settings & kill-switch:** **Right-click** the top-bar icon to switch modes, providers, TTS, inspect history, or Approve/Reject; **middle-click** (or press `SUPER + F9` / run `omadive abort`) to halt any running action immediately.
